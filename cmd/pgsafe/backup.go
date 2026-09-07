@@ -109,6 +109,9 @@ func newBackupCmd() *cobra.Command {
 				if parent == "" {
 					return errCfg("backup: --type=incr requires --parent=<backup-id>")
 				}
+				if mode != backup.ModeSimple {
+					return errCfg("backup: --type=incr runs in simple mode only (no pg.host, --workers=1); got mode %q", mode)
+				}
 				return runBackup(cmd.Context(), cfg, cmd.OutOrStdout(), backup.TypeIncremental, parent, lockTimeout, mode, sshTarget, sshExtraArgs, remoteCommand, workers, workerWritesDirectly, confirmProxy, backup.WALSource(walSource), standalone, noResume)
 			default:
 				return errCfg("backup: --type=%q must be full or incr", backupType)
@@ -116,7 +119,7 @@ func newBackupCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().String("type", "full", "backup type (full|incr)")
-	cmd.Flags().String("parent", "", "parent backup ID for --type=incr (PG 17+)")
+	cmd.Flags().String("parent", "", "parent backup ID for --type=incr (PG 17+, simple mode); \"latest\" picks the newest backup in the storage")
 	cmd.Flags().Duration("lock-timeout", 0, "max wait for the per-server lock (0 = wait forever)")
 	cmd.Flags().String("ssh-target", "", "SSH target for the PG host (user@host[:port]); shadows pg.host in YAML. Empty (and pg.host empty) = PG-native (libpq) mode.")
 	cmd.Flags().String("ssh-extra-args", "", `extra args for /usr/bin/ssh, shell-quoted (e.g. --ssh-extra-args="-p 2222 -i ~/.ssh/id_ed25519")`)

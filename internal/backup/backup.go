@@ -35,6 +35,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/vyruss/pgsafe/internal/filter"
+	"github.com/vyruss/pgsafe/internal/info"
 	"github.com/vyruss/pgsafe/internal/manifest"
 	"github.com/vyruss/pgsafe/internal/pg"
 	"github.com/vyruss/pgsafe/internal/pg/basebackup"
@@ -56,6 +57,12 @@ var (
 	// protocol calls (pg_basebackup subprocess, pg_switch_wal,
 	// pg_backup_start/stop, stop-LSN parsing). Maps to exit code 3.
 	ErrPGProtocol = errors.New("backup: PG protocol")
+
+	// ErrIncrementalMode is returned when Type is TypeIncremental in a
+	// mode that has no incremental driver. Only simple mode drives
+	// pg_basebackup --incremental; the fast modes would otherwise take
+	// a full backup under an incremental label.
+	ErrIncrementalMode = errors.New("backup: incremental backups run in simple mode only")
 
 	// ErrStorage is returned for storage-backend failures that aren't
 	// transient (manifest write, atomic-rename, fsync, open). Maps to
@@ -163,6 +170,10 @@ const (
 	TypeFull Type = "full"
 	// TypeIncremental is a backup chained against a parent's manifest (suffix "I").
 	TypeIncremental Type = "incremental"
+
+	// ParentLatest, given as Options.ParentBackupID, chains the
+	// incremental to the backup with the newest start time in the storage.
+	ParentLatest = "latest"
 )
 
 // StopLSNFunc returns the post-basebackup stop LSN. Production implementations
@@ -311,6 +322,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	default:
 		return Result{}, fmt.Errorf("backup: unknown WALSource %q", opts.WALSource)
 	}
+	if opts.Type == TypeIncremental && opts.Mode != ModeSimple {
+		return Result{}, fmt.Errorf("%w (got mode %q)", ErrIncrementalMode, opts.Mode)
+	}
 	// Pre-flight free-space hint (POSIX-only — cloud backends have
 	// effectively unbounded space). Best-effort: a low-disk warning
 	// goes to stderr; we don't fail the backup here because the
@@ -333,6 +347,27 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	default:
 		return Result{}, fmt.Errorf("backup: mode %q not implemented", opts.Mode)
 	}
+}
+
+// latestBackupID returns the ID of the backup with the newest start
+// time. Lexical order would not do: an incremental's ID begins with its
+// parent's, so a fresh incremental on an old chain sorts below a full
+// backup taken in between.
+func latestBackupID(ctx context.Context, b storage.Backend) (string, error) {
+	records, _, err := info.List(ctx, b)
+	if err != nil {
+		return "", fmt.Errorf("backup: resolve parent=latest: %w", err)
+	}
+	var latest info.BackupRecord
+	for _, r := range records {
+		if latest.BackupID == "" || r.StartTime.After(latest.StartTime) {
+			latest = r
+		}
+	}
+	if latest.BackupID == "" {
+		return "", errors.New("backup: parent=latest but the storage holds no backup to chain from")
+	}
+	return latest.BackupID, nil
 }
 
 // multiState tracks per-backend liveness across a multi-storage backup. Dead
@@ -482,6 +517,12 @@ func runSimple(ctx context.Context, opts Options) (Result, error) {
 	if opts.Type == TypeIncremental {
 		if opts.ParentBackupID == "" {
 			return Result{}, errors.New("backup: incremental requires ParentBackupID")
+		}
+		if opts.ParentBackupID == ParentLatest {
+			if opts.ParentBackupID, err = latestBackupID(ctx, opts.Backend); err != nil {
+				return Result{}, err
+			}
+			logf("parent=latest resolved to %s", opts.ParentBackupID)
 		}
 		path, cleanup, err := stageParentManifest(ctx, opts.Backend, opts.ParentBackupID, opts.ScratchDir)
 		if err != nil {

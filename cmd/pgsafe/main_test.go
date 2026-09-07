@@ -206,6 +206,27 @@ func TestBackupIncrRequiresParent(t *testing.T) {
 	}
 }
 
+// TestBackupIncrRequiresSimpleMode: the incremental driver exists only
+// in simple mode, so an incremental request in either fast mode is a
+// usage error (exit 2) raised before the lock or the PG connection.
+func TestBackupIncrRequiresSimpleMode(t *testing.T) {
+	t.Parallel()
+	cfg := writeFixtureConfig(t)
+	for name, extra := range map[string][]string{
+		"remote-parallel": {"--workers", "2"},
+		"worker":          {"--ssh-target", "postgres@db.example"},
+	} {
+		args := append([]string{"backup", "--type", "incr", "--parent", "20260101T000000F", "--config", cfg}, extra...)
+		rc, _, stderr := runRoot(t, args...)
+		if rc != 2 {
+			t.Errorf("%s: exit code = %d, want 2; stderr=%q", name, rc, stderr)
+		}
+		if !strings.Contains(stderr, "simple") {
+			t.Errorf("%s: stderr should name simple mode; got %q", name, stderr)
+		}
+	}
+}
+
 // TestBackupLockTimeoutExitCode9 proves the per-server lock (Invariant
 // #4) blocks a concurrent backup and the timeout maps to exit 9. We
 // hold the lock from the test goroutine via the same flock primitive
@@ -252,6 +273,33 @@ func TestBackupBadType(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "full or incr") {
 		t.Errorf("stderr should explain valid types; got %q", stderr)
+	}
+}
+
+// TestDefaultRestoreCommand: the default restore_command runs this very
+// binary's archive-get against the same config, with the config path
+// made absolute because PostgreSQL runs the command from its data
+// directory.
+func TestDefaultRestoreCommand(t *testing.T) {
+	t.Parallel()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := defaultRestoreCommand("pgsafe.yaml", "")
+	if err != nil {
+		t.Fatalf("defaultRestoreCommand: %v", err)
+	}
+	abs, _ := filepath.Abs("pgsafe.yaml")
+	if want := exe + " archive-get --config " + abs + " %f %p"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	got, err = defaultRestoreCommand("/etc/pgsafe.yaml", "prod")
+	if err != nil {
+		t.Fatalf("defaultRestoreCommand: %v", err)
+	}
+	if want := exe + " archive-get --config /etc/pgsafe.yaml --server prod %f %p"; got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
 
