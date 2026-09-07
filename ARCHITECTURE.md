@@ -4,6 +4,7 @@ This document records the design decisions and module layering of pgSafe. It is 
 
 ## Contents
 
+- [Design tenets](#design-tenets)
 - [Toolchain](#toolchain)
 - [Module path and layout](#module-path-and-layout)
 - [Filter chain](#filter-chain)
@@ -13,11 +14,56 @@ This document records the design decisions and module layering of pgSafe. It is 
 - [Restore](#restore)
 - [Wire architecture](#wire-architecture)
 - [Operational commands](#operational-commands)
-- [Tenet-3 scoped credentials](#tenet-3-scoped-credentials)
+- [Scoped credentials (Tenet 3)](#scoped-credentials-tenet-3)
 - [Real-cloud validation](#real-cloud-validation)
 - [Divergences from pgBackRest (D-entries)](#divergences-from-pgbackrest-d-entries)
 
 ---
+
+## Design tenets
+
+Three design tenets constrain every decision recorded below. Code
+comments and the D-entries refer to them by number, so the number is the
+identifier and this section is its definition. The tenets are goals the
+design is held to; where the code does not yet meet one, the entry says
+so and points at the fix.
+
+### Tenet 1: PostgreSQL never knows pgSafe exists
+
+pgSafe runs no code inside the PostgreSQL backend: no extension, no
+`archive_library`, no hooks. Cluster identity comes from SQL functions
+(`pg_control_system`, `pg_control_checkpoint` and their siblings), never
+from parsing `pg_control` on disk. WAL leaves the cluster through
+`archive_command` as a separate process, and simple-mode file data comes
+through `pg_basebackup` over a replication connection. A backup tool that
+cannot crash, leak in, or block the database is the point; the cost is
+one process spawn per WAL segment, which is small against the segment
+upload it precedes.
+
+### Tenet 2: standards and libraries first
+
+Where PostgreSQL or a maintained library defines a format or a client,
+pgSafe uses it rather than writing its own. The manifest is PostgreSQL's
+`backup_manifest`, so `pg_verifybackup` can check a pgSafe backup.
+Incrementals use the PostgreSQL 17 WAL summarizer and are combined with
+`pg_combinebackup`. Storage clients are the vendors' SDKs, encryption is
+`age`, HTTP and TLS are the Go standard library, and SSH is the system
+`ssh` binary. Every library pgSafe does not write is a class of bugs
+pgSafe does not own.
+
+### Tenet 3: no storage credentials on the database host
+
+The database host is the host most likely to be compromised, so it must
+hold no credential that can read or delete backups. In worker mode the
+caller vends a short-lived, prefix-scoped, write-only credential and
+hands it to the worker in memory over the RPC channel; nothing persists
+to the database host's disk. The `archive_command` path does not yet meet
+this tenet: `pgsafe archive-push` opens the storage with the credentials
+in its configuration file, and its push sequence needs list and delete
+permission on the WAL prefix. With `archive_mode = on` the tenet holds
+only as far as the operator scopes that credential. Making the tenet
+hold as written is a planned change: a single conditional write to the
+final key, so that a create-only credential is enough for `archive-push`.
 
 ## Toolchain
 
@@ -139,7 +185,7 @@ YAML knob `storages:` (list, plural) is the modern form; legacy singular `storag
 
 `pg.Cluster` is the caller seam — one method per PG operation (`Identity`, `BaseBackup`, `Close`); a hand-written mock lives in tests. The interface deliberately hides BASE_BACKUP implementation details (shell-out vs. native libpq) so callers stay decoupled.
 
-`internal/pg/identity` reads cluster identity (system_identifier, control version, catalog version, timeline, checkpoint LSN, WAL segment size) via SQL functions only — `pg_control_system`, `pg_control_init`, `pg_control_checkpoint`, `pg_control_recovery`. Per Tenet 1, pgsafe never parses `pg_control` on disk; we ask the running cluster.
+`internal/pg/identity` reads cluster identity (system_identifier, control version, catalog version, timeline, checkpoint LSN, WAL segment size) via SQL functions only — `pg_control_system`, `pg_control_init`, `pg_control_checkpoint`, `pg_control_recovery`. Per [Tenet 1](#tenet-1-postgresql-never-knows-pgsafe-exists), pgsafe never parses `pg_control` on disk; we ask the running cluster.
 
 **Non-obvious PG 18 fact:** `wal_segment_size` is *not* a column of `pg_control_checkpoint()`; it's `bytes_per_wal_segment` in `pg_control_init()`. Some older docs and adjacent tooling suggest otherwise.
 
@@ -164,7 +210,7 @@ Validation only runs in remote-parallel and worker modes (where pgsafe reads `$P
 
 ### `pg_read_binary_file`
 
-`internal/pg/readbinary` reads PG-side files via repeated `pg_read_binary_file(path, offset, length, true)` calls (default 64 MiB chunks; below PG's 1 GiB per-call ceiling). Implements `io.Reader` so the caller wires it through the same filter chain as a tar entry. `ListPGData(ctx, pool)` walks `$PGDATA` via a recursive CTE over `pg_ls_dir` + `pg_stat_file`, excluding `pg_wal*`, `postmaster.pid`, `postmaster.opts`, `pg_internal.init`. Requires `pg_read_server_files` membership.
+`internal/pg/readbinary` reads PG-side files via repeated `pg_read_binary_file(path, offset, length, true)` calls (default 64 MiB chunks; below PG's 1 GiB per-call ceiling). Implements `io.Reader` so the caller wires it through the same filter chain as a tar entry. `ListPGData(ctx, pool)` walks `$PGDATA` via a recursive CTE over `pg_ls_dir` + `pg_stat_file` and applies the same exclusions as PostgreSQL's own base backup (`basebackup.c`): `pgsql_tmp*` and `pg_internal.init*` entries at any depth, the fixed runtime files (`postmaster.pid`, `postmaster.opts`, `backup_label`, `tablespace_map`, `backup_manifest`, `postgresql.auto.conf.tmp`, `current_logfiles.tmp`), and the contents of `pg_wal`, `pg_replslot`, `pg_stat_tmp`, `pg_dynshmem`, `pg_notify`, `pg_serial`, `pg_snapshots` and `pg_subtrans`. `ListPGDataDirs` shares the walk and keeps those directories in its list so restore recreates them empty. `Reader.Prime` fetches the first chunk before the caller opens a storage object and returns `ErrVanished` for a file PostgreSQL removed after the listing; the remote-parallel caller logs a warning and leaves the file out of the manifest, as `pg_basebackup` does. Requires `pg_read_server_files` membership.
 
 ---
 
@@ -249,7 +295,7 @@ YAML knobs: `backup.resume`, `backup.resume_checkpoint_every_n_files`, `backup.r
 
 ## Restore
 
-`internal/restore` handles file copy, PITR target selection, parallel file copy, tablespace remap, signal-file generation, WAL fetch, and incremental chain combination.
+`internal/restore` handles file copy, PITR target selection, parallel file copy, tablespace remap, signal-file generation, WAL staging, and incremental chain combination. With a `restore_command` (the CLI default is the running binary's `archive-get` against the same `--config`), restore stages only the sidecar's bracket segments into `pg_wal` and PostgreSQL fetches later segments and `<TLI>.history` files on demand, so recovery follows a promotion to the newest timeline. With `/bin/false` (`restore.NoRestoreCommand`), for a target that cannot run pgsafe, restore copies every archived WAL file, history files included.
 
 PITR targets become PG GUCs in the generated `postgresql.auto.conf` snippet: `TargetTime` → `recovery_target_time`, `TargetXID` → `recovery_target_xid`, `TargetLSN` → `recovery_target_lsn`, `TargetName` → `recovery_target_name`, `TargetAction` → `recovery_target_action`. At most one target may be set (CLI enforces); `TargetAction` defaults to `pause`.
 
@@ -260,7 +306,7 @@ Parallel restore uses `errgroup` with `SetLimit(--workers)`; default is 4.
 **Two non-obvious operational details:**
 
 - **Empty directories.** PG's tar stream includes empty directory entries (`pg_notify`, `pg_stat`, `pg_subtrans`, etc.) that the cluster needs at startup. The Files array doesn't capture them, so the caller collects directory paths and stores them in the sidecar's `Directories []string` field. Restore mkdirs each before placing files.
-- **The `/bin/false` `restore_command`.** PG requires `restore_command` to be present when `recovery.signal` is set, but our restore pre-stages all needed WAL into `pg_wal/`. PG consumes those first and only falls back to `restore_command` after — at which point `/bin/false` signals end-of-archive and recovery completes cleanly.
+- **The `/bin/false` `restore_command`.** Written on request (`--restore-command /bin/false`), in config-less mode, and for worker restores, where the PostgreSQL host holds no storage credential. PG requires `restore_command` to be present when `recovery.signal` is set; restore pre-stages every archived WAL file into `pg_wal/`, PG consumes those, and `/bin/false` then signals end-of-archive so recovery completes cleanly.
 
 ---
 
@@ -337,9 +383,9 @@ WAL pruning uses lexicographic comparison: 24-hex-char segment names sort chrono
 
 ---
 
-## Tenet-3 scoped credentials
+## Scoped credentials (Tenet 3)
 
-`internal/transport/creds` is the Tenet-3 layer: the caller (running on the backup host, where long-lived storage credentials are allowed) mints a short-lived, prefix-scoped, write-only credential and delivers it to the PG-host worker over the JSON-RPC channel. The worker uses the credential only for the duration of the backup; it never persists to disk on the PG host.
+`internal/transport/creds` implements [Tenet 3](#tenet-3-no-storage-credentials-on-the-database-host) for the worker's base-backup path: the caller (running on the backup host, where long-lived storage credentials are allowed) mints a short-lived, prefix-scoped, write-only credential and delivers it to the PG-host worker over the JSON-RPC channel. The worker uses the credential only for the duration of the backup; it never persists to disk on the PG host.
 
 | Backend | Mechanism | Lifetime |
 |---|---|---|
@@ -350,7 +396,7 @@ WAL pruning uses lexicographic comparison: 24-hex-char segment names sort chrono
 
 `OpenBackendFromCredential(ctx, c)` is the worker-side companion: takes a `Credential` and returns an opened `storage.Backend` using only the in-memory credential. The credential lives in the worker's heap until process exit; nothing persists.
 
-`internal/worker` is the production `rpc.WorkerService` implementation. `runWorkerBackup` is the caller-side orchestration: `bracket.Start` → query PG for `data_directory` → mint scoped credentials → `ssh.Dial` → `Hello` (asserts protocol-version match) → `Configure` (ships creds + recipients + file list + `data_directory`) → parallel `StreamFile` (N goroutines over a single connection; `net/rpc` dispatches one handler goroutine per call) → `WriteBlob backup_label` + `tablespace_map` (filtered) → `bracket.Stop` → WAL-wait → `WriteBlob backup_manifest.tmp` + `Storage-Metadata.json` (plaintext) → `Commit`. **Every backend write goes through the worker** — the worker is the only process with the scoped credential.
+`internal/worker` is the production `rpc.WorkerService` implementation. `runWorkerBackup` is the caller-side orchestration: `bracket.Start` → query PG for `data_directory` → mint scoped credentials → `ssh.Dial` → `Hello` (asserts protocol-version match) → `Configure` (ships creds + recipients + file list + `data_directory`) → parallel `StreamFile` (N goroutines over a single connection; `net/rpc` dispatches one handler goroutine per call; a file that vanished between listing and `open` answers `Vanished` and the caller leaves it out of the manifest) → `WriteBlob backup_label` + `tablespace_map` (filtered) → `bracket.Stop` → WAL-wait → `WriteBlob backup_manifest.tmp` + `Storage-Metadata.json` (plaintext) → `Commit`. **Every backend write goes through the worker** — the worker is the only process with the scoped credential.
 
 ---
 
@@ -409,7 +455,7 @@ Operators arriving from pgBackRest may want pgsafe to behave like the tool they 
 - **Reason:** stdlib, plain Go interfaces as schema, human-readable for debugging via `socat -v`.
 - **Reversal:** swap to gRPC; method signatures already line up (Capitalized, two-arg, second is pointer to result).
 
-### D-008 — Tenet-3 scoped credentials
+### D-008 — scoped credentials (Tenet 3)
 
 - **pgBackRest:** credentials live in the config file on every host that participates.
 - **pgSafe:** the caller mints scoped, short-lived credentials per backup; they live in worker process memory and never touch the PG host's disk. PG-host compromise yields write-only, prefix-bounded, ~1-hour-expiring tokens.

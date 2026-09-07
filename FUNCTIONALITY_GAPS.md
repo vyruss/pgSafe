@@ -1,8 +1,85 @@
 # Functional Gaps vs pgBackRest
 
-Features pgSafe does not cover, split into capabilities it still needs to implement and capabilities it has deliberately chosen not to provide. The two projects make different design choices; this document exists for operators comparing them.
+Features pgSafe does not cover, split into high-importance capabilities that
+change whether pgSafe fits a deployment, smaller features it still needs to
+implement, and capabilities it has deliberately chosen not to provide. The
+two projects make different design choices; this document exists for
+operators comparing them.
 
 > Verified against the [pgBackRest source](https://github.com/pgbackrest/pgbackrest) and pgSafe HEAD.
+
+## High-importance gaps
+
+These are capabilities operators rely on in pgBackRest that pgSafe does not
+have. Each one decides whether pgSafe fits a class of deployment, so they
+come before everything else in this document.
+
+### Asynchronous and parallel WAL archiving
+
+PostgreSQL invokes `archive_command` for one segment at a time and waits
+for it to exit. `pgsafe archive-push` performs a `Stat`, a prefix `List`,
+a `Put` and a `Commit` per segment, and on the cloud drivers `Commit` is a
+conditional copy plus a delete, so one 16 MiB segment costs about six
+storage round-trips in series. A primary that generates WAL faster than
+that sequence completes accumulates segments in `pg_wal` until the disk
+fills. pgBackRest solves this with `archive-async`, a local spool
+directory, and `process-max` parallel pushes; the same design gives
+`archive-get` prefetch during recovery, which pgSafe also lacks, so
+point-in-time replay from object storage is bounded by one fetch per
+segment in series.
+
+**Plumbing needed:** a spool directory on the database host that
+`archive-push` writes to and acknowledges immediately, a background
+pusher that drains the spool with N concurrent `Push` calls and records
+per-segment status, and an `archive-get` that prefetches the next
+segments into a local cache while PostgreSQL replays the current one.
+
+### Delta restore
+
+Every `pgsafe restore` copies the complete backup into an empty target
+directory. Restoring over an existing data directory, copying only the
+files whose checksum differs, is how operators re-synchronise a standby
+or retry a failed restore without waiting for a full copy. pgBackRest
+provides this as `--delta`.
+
+**Plumbing needed:** a `--delta` flag on the restore subcommand, a
+pre-pass that hashes existing files in the target against the manifest,
+and a per-file skip for matches. The plaintext SHA-256 the manifest
+already records (Invariant #3) is the comparison key.
+
+### File bundling
+
+pgSafe writes one storage object per PostgreSQL file. A cluster with many
+small relations or many partitions produces tens of thousands of objects
+per backup, which is slow on object stores and expensive under
+per-request pricing. pgBackRest bundles small files into larger objects
+and records the offsets in its manifest.
+
+**Plumbing needed:** a bundle writer in the filter pipeline that
+concatenates files below a size threshold into a single object, a
+manifest extension recording bundle name and offset per file, and a
+restore path that seeks within bundles. The PostgreSQL `backup_manifest`
+format has no bundle concept, so the offsets belong in the pgSafe
+sidecar.
+
+### Incremental backups on PostgreSQL 13 to 16 and in the fast modes
+
+pgSafe's incremental backup uses the WAL summarizer that PostgreSQL 17
+introduced, through `pg_basebackup --incremental`, so it exists only in
+simple mode and only on PostgreSQL 17 or newer. On PostgreSQL 13 to 16
+pgSafe takes full backups only, and in remote-parallel and worker mode
+the incremental type is not implemented on any version. pgBackRest
+offers file-level differential and incremental backups on every
+supported version and in every mode. pgSafe rejects an incremental
+request in the two fast modes with a usage error, and `pg_basebackup`
+itself refuses one on PostgreSQL 16 or older; the capability is the gap
+recorded here.
+
+**Plumbing needed:** a file-level incremental driver for the two fast
+modes that compares each file's plaintext SHA-256 against the parent
+manifest and streams only changed files, a sidecar record of which parent
+each unchanged file resolves to, and a restore path that materialises the
+chain without `pg_combinebackup`.
 
 ## Features pgSafe does not yet implement
 
@@ -32,7 +109,7 @@ pgSafe expects operators to halt unattended activity through the deployment subs
 
 **Reasons:**
 
-1. **Tenet 3 multi-host.** pgSafe in worker mode runs on both the caller and the PG host. A stop-file in `/tmp` on one host doesn't cover the other; a multi-host stop signal has to live storage-side, which means a storage round-trip on every invocation just to check the flag.
+1. **Two hosts.** pgSafe in worker mode runs on both the caller and the PG host. A stop-file in `/tmp` on one host doesn't cover the other; a multi-host stop signal has to live storage-side, which means a storage round-trip on every invocation just to check the flag.
 2. **Modern substrates are stronger.** systemd timers, k8s scaling, IAM revoke, and feature flags all exist universally now; the stop-file pattern dates from a cron-era substrate without uniform job control.
 3. **Correctness chore.** Race-free per-host stop-file checks plus the SIGTERM-in-flight-PIDs path add hundreds of lines and a fault-test class. Scoped out of v1.
 
