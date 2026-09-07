@@ -138,6 +138,7 @@ func TestE2EHappyPath_BackupRestoreVerify(t *testing.T) {
 		"--config", configPath2,
 		"--target", restoreDir,
 		"--identity-file", identityPath,
+		"--restore-command", "/bin/false", // the restored cluster boots in a container without pgsafe
 	)
 
 	// Step 5: validate via pg_verifybackup against the restored target.

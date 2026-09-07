@@ -82,16 +82,20 @@ func SegmentKeyPrefix(timeline uint32, segmentName string) string {
 	return fmt.Sprintf("%s/%s-", SegmentDir(timeline), segmentName)
 }
 
-// SegmentNameFromBasename strips the "-<sha256-hex>" suffix from a
-// storage-stored WAL basename like "<seg>-<sha>" and returns the bare
-// PG-recognised segment name. Returns ok=false for any name that
-// doesn't fit the expected layout (24-char hex segment + '-' + 64-char
-// hex SHA).
-func SegmentNameFromBasename(base string) (string, bool) {
-	if len(base) != 24+1+64 || base[24] != '-' {
+// NameFromBasename strips the "-<sha256-hex>" suffix from a
+// stored WAL basename and returns the file name PG knows: a segment,
+// or a .partial, .backup or .history file. ok is false when the suffix
+// is missing or the remainder is not one of those forms, which keeps
+// in-flight ".<rand>.tmp" keys out of a restore.
+func NameFromBasename(base string) (string, bool) {
+	i := len(base) - (1 + 64)
+	if i < 1 || base[i] != '-' || !isHex(base[i+1:]) {
 		return "", false
 	}
-	return base[:24], true
+	if !IsArchivableFile(base[:i]) {
+		return "", false
+	}
+	return base[:i], true
 }
 
 // FindSegment returns the full storage key for the named segment by

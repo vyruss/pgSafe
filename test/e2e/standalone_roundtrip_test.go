@@ -99,6 +99,7 @@ func TestE2EStandaloneBackupRestore(t *testing.T) {
 		"--config", configPath,
 		"--target", restoreDir,
 		"--identity-file", identityPath,
+		"--restore-command", "/bin/false", // the restored cluster boots in a container without pgsafe
 	)
 
 	// The bracket WAL must be in <restoreDir>/pg_wal/* — that's where

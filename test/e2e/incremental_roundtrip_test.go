@@ -116,6 +116,7 @@ func TestE2EIncrementalChainRoundtrip(t *testing.T) {
 		"--target", restoreDir,
 		"--identity-file", identityPath,
 		"--backup-id", incrID,
+		"--restore-command", "/bin/false", // the restored cluster boots in a container without pgsafe
 	)
 
 	// 5. Sanity checks on restored tree.

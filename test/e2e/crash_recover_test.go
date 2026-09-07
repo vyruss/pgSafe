@@ -130,6 +130,7 @@ func TestE2ECrashAndRecover(t *testing.T) {
 		"--config", configPath,
 		"--target", restoreDir,
 		"--identity-file", identityPath,
+		"--restore-command", "/bin/false", // the restored cluster boots in a container without pgsafe
 	)
 	if err := runPgVerifybackup(t, restoreDir); err != nil {
 		t.Fatalf("pg_verifybackup after recovery: %v", err)

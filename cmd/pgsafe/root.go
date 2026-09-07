@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -306,7 +307,7 @@ func newRestoreCmd() *cobra.Command {
 	cmd.Flags().Int("workers", 4, "parallel restore workers; --workers=1 for single-connection behaviour")
 	cmd.Flags().StringArray("tablespace", nil, "remap a tablespace as OID=PATH (repeatable)")
 	cmd.Flags().Bool("standby", false, "produce a standby (writes standby.signal instead of recovery.signal)")
-	cmd.Flags().String("restore-command", "", "override PG restore_command (default: /bin/false sentinel)")
+	cmd.Flags().String("restore-command", "", "PG restore_command. Default: this binary's archive-get with the same --config (none in config-less mode). Pass /bin/false for a target without pgsafe: the whole WAL archive is staged into pg_wal instead")
 
 	// PITR target group — at most one may be set; CLI enforces it.
 	cmd.Flags().String("target-time", "", "PITR target: ISO 8601 timestamp")
@@ -346,6 +347,26 @@ func runRestore(ctx context.Context, cmd *cobra.Command, cfg *config.Config, tar
 	return nil
 }
 
+// defaultRestoreCommand builds the restore_command a local restore writes
+// when the operator gives none: this binary's archive-get against the same
+// config. The config path is made absolute because PostgreSQL runs the
+// command from its data directory.
+func defaultRestoreCommand(configPath, server string) (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("restore: locate pgsafe binary: %w", err)
+	}
+	abs, err := filepath.Abs(configPath)
+	if err != nil {
+		return "", fmt.Errorf("restore: --config %q: %w", configPath, err)
+	}
+	rc := exe + " archive-get --config " + abs
+	if server != "" {
+		rc += " --server " + server
+	}
+	return rc + " %f %p", nil
+}
+
 // buildRestoreOptions collects the restore flags from cobra into
 // a restore.Options. Returns a "usage error" suitable for exit code 2 when
 // flags are mutually-exclusive-violating or malformed.
@@ -366,6 +387,13 @@ func buildRestoreOptions(cmd *cobra.Command, backend storage.Backend, target str
 		opts.StandbyMode = s
 	}
 	if rc, _ := cmd.Flags().GetString("restore-command"); rc != "" {
+		opts.RestoreCommand = rc
+	} else if cfgPath, _ := cmd.Flags().GetString("config"); cfgPath != "" {
+		server, _ := cmd.Flags().GetString("server")
+		rc, err := defaultRestoreCommand(cfgPath, server)
+		if err != nil {
+			return restore.Options{}, err
+		}
 		opts.RestoreCommand = rc
 	}
 

@@ -149,6 +149,35 @@ func TestSegmentKeyAndTimelineParse(t *testing.T) {
 	}
 }
 
+// TestNameFromBasename covers every file form PostgreSQL ships
+// through archive_command, since restore stages all of them into pg_wal
+// and recovery needs the .history files to follow a timeline switch.
+func TestNameFromBasename(t *testing.T) {
+	t.Parallel()
+	const sha = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+	cases := []struct {
+		base string
+		want string
+		ok   bool
+	}{
+		{seg1 + "-" + sha, seg1, true},
+		{"00000002.history-" + sha, "00000002.history", true},
+		{seg1 + ".partial-" + sha, seg1 + ".partial", true},
+		{seg1 + ".00000028.backup-" + sha, seg1 + ".00000028.backup", true},
+		{seg1, "", false},
+		{seg1 + "-" + sha[:63], "", false},
+		{seg1 + "-" + sha + ".0011223344556677.tmp", "", false},
+		{"nope-" + sha, "", false},
+		{"-" + sha, "", false},
+	}
+	for _, c := range cases {
+		got, ok := archive.NameFromBasename(c.base)
+		if got != c.want || ok != c.ok {
+			t.Errorf("NameFromBasename(%q) = (%q, %v), want (%q, %v)", c.base, got, ok, c.want, c.ok)
+		}
+	}
+}
+
 func TestTimelineFromSegmentRejectsGarbage(t *testing.T) {
 	t.Parallel()
 	if _, err := archive.TimelineFromSegment("nope"); err == nil {
