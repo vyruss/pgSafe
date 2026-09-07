@@ -150,6 +150,11 @@ type StreamFileResponse struct {
 	Bytes   int64
 	SHA256  [32]byte
 	ModTime time.Time
+
+	// Vanished is true when the file was gone by the time the worker
+	// opened it. The other fields are then zero and the caller leaves
+	// the file out of the manifest, as pg_basebackup does.
+	Vanished bool
 }
 
 // SHA256Hex is a convenience for log lines.
@@ -202,6 +207,9 @@ type StreamChunkResponse struct {
 	SHA256  [32]byte // plaintext digest, for the manifest
 	ModTime time.Time
 	Body    []byte // encrypted+compressed bytes; caller writes this
+
+	// Vanished has the same meaning as in StreamFileResponse.
+	Vanished bool
 }
 
 // CommitRequest atomic-renames Tmp → Final on the backend (the worker's

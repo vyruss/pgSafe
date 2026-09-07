@@ -82,6 +82,10 @@ type WorkerOptions struct {
 	// entire $PGDATA file list at once.
 	Workers int
 
+	// afterList runs between the PGDATA listing and the file reads.
+	// Tests remove a listed file here to exercise the vanished-file path.
+	afterList func()
+
 	// WorkerWritesDirectly chooses where the encrypted bytes land:
 	//
 	//   true  — worker constructs its own Backend (cloud SDK, or a POSIX
@@ -305,6 +309,9 @@ func runWorkerBackup(ctx context.Context, opts Options, wOpts WorkerOptions) (Re
 		return Result{}, fmt.Errorf("backup: ListPGData: %w", err)
 	}
 	logf("discovered %d files in $PGDATA", len(files))
+	if wOpts.afterList != nil {
+		wOpts.afterList()
+	}
 
 	// Empty runtime dirs (pg_notify, pg_replslot, …) — restore needs the
 	// list because they have no files for parent-dir creation to cover.
@@ -629,6 +636,10 @@ func runWorkerBackup(ctx context.Context, opts Options, wOpts WorkerOptions) (Re
 				if err != nil {
 					return fmt.Errorf("backup: StreamFile %s: %w", f.Path, err)
 				}
+				if sfResp.Vanished {
+					logf("skipping %s: removed by PostgreSQL after listing", f.Path)
+					return nil
+				}
 				mbMu.Lock()
 				mb.AddFile(sfResp.Path, sfResp.Bytes, sfResp.SHA256, sfResp.ModTime)
 				fileCount++
@@ -642,6 +653,10 @@ func runWorkerBackup(ctx context.Context, opts Options, wOpts WorkerOptions) (Re
 			scResp, err := cli.StreamChunk(rpc.StreamChunkRequest{Path: f.Path})
 			if err != nil {
 				return fmt.Errorf("backup: StreamChunk %s: %w", f.Path, err)
+			}
+			if scResp.Vanished {
+				logf("skipping %s: removed by PostgreSQL after listing", f.Path)
+				return nil
 			}
 			repoPath := filepath.ToSlash(filepath.Join(backupID, f.Path))
 			wc, err := opts.Backend.Put(gctx, repoPath)
@@ -734,12 +749,18 @@ func runWorkerBackup(ctx context.Context, opts Options, wOpts WorkerOptions) (Re
 				if err != nil {
 					return Result{}, fmt.Errorf("backup: walgrab StreamFile %s: %w", rel, err)
 				}
+				if sfResp.Vanished {
+					return Result{}, fmt.Errorf("backup: walgrab: bracket segment %s vanished from pg_wal", rel)
+				}
 				mb.AddFile(sfResp.Path, sfResp.Bytes, sfResp.SHA256, sfResp.ModTime)
 				continue
 			}
 			scResp, err := cli.StreamChunk(rpc.StreamChunkRequest{Path: rel})
 			if err != nil {
 				return Result{}, fmt.Errorf("backup: walgrab StreamChunk %s: %w", rel, err)
+			}
+			if scResp.Vanished {
+				return Result{}, fmt.Errorf("backup: walgrab: bracket segment %s vanished from pg_wal", rel)
 			}
 			repoPath := filepath.ToSlash(filepath.Join(backupID, rel))
 			wc, err := opts.Backend.Put(ctx, repoPath)

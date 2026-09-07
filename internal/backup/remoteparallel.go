@@ -47,6 +47,10 @@ type RemoteParallelOptions struct {
 	// otherwise. The caller probes the cluster to pick a safe
 	// default; operators can override via config.
 	PageChecksumMode pagechecksum.Mode
+
+	// afterList runs between the PGDATA listing and the file reads.
+	// Tests remove a listed file here to exercise the vanished-file path.
+	afterList func()
 }
 
 // runRemoteParallel implements ModeRemoteParallel. It mirrors runSimple's
@@ -115,6 +119,9 @@ func runRemoteParallel(ctx context.Context, opts Options, rpOpts RemoteParallelO
 		return Result{}, fmt.Errorf("backup: ListPGData: %w", err)
 	}
 	logf("discovered %d files in $PGDATA", len(files))
+	if rpOpts.afterList != nil {
+		rpOpts.afterList()
+	}
 
 	// Manifest builder.
 	mb := manifest.NewBuilder(manifest.BackupStartInfo{
@@ -137,6 +144,10 @@ func runRemoteParallel(ctx context.Context, opts Options, rpOpts RemoteParallelO
 		f := f
 		g.Go(func() error {
 			n, sum, modTime, err := streamOneFile(gctx, rpOpts, f, opts, backupID)
+			if errors.Is(err, readbinary.ErrVanished) {
+				logf("skipping %s: removed by PostgreSQL after listing", f.Path)
+				return nil
+			}
 			if err != nil {
 				return fmt.Errorf("file %s: %w", f.Path, err)
 			}
@@ -262,6 +273,10 @@ func streamOneFile(
 	// belt-and-braces here.
 	if strings.Contains(f.Path, "..") || strings.HasPrefix(f.Path, "/") {
 		return 0, [32]byte{}, time.Time{}, fmt.Errorf("traversal-style path %q rejected", f.Path)
+	}
+	// Detect a vanished file before opening a storage object for it.
+	if err := rb.Prime(ctx); err != nil {
+		return 0, [32]byte{}, time.Time{}, err
 	}
 
 	repoPath := filepath.ToSlash(filepath.Join(backupID, f.Path))

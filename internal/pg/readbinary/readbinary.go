@@ -22,6 +22,11 @@ import (
 // buffer + libpq result buffer reasonable working-set sizes.
 const DefaultChunkSize = 64 * 1024 * 1024
 
+// ErrVanished reports a listed file that no longer exists when read.
+// PostgreSQL removes temporary and dropped-relation files at any time,
+// and its own base backup skips such files rather than failing.
+var ErrVanished = errors.New("readbinary: file vanished after listing")
+
 // Reader streams a single PG-side file via repeated chunked SQL calls.
 // Implements io.Reader.
 type Reader struct {
@@ -72,6 +77,25 @@ func (r *Reader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// Prime fetches the first chunk so a vanished file is detected before
+// the caller opens a storage object for it. Reads then serve the primed
+// bytes; calling Prime is optional.
+func (r *Reader) Prime(ctx context.Context) error {
+	want := r.chunkSize
+	if r.totalSize < want {
+		want = r.totalSize
+	}
+	missing, chunk, err := r.readChunk(ctx, 0, want)
+	if err != nil {
+		return err
+	}
+	if missing {
+		return ErrVanished
+	}
+	r.buf, r.bufPos, r.offset = chunk, 0, int64(len(chunk))
+	return nil
+}
+
 func (r *Reader) fetchNext(ctx context.Context) error {
 	if r.offset >= r.totalSize {
 		r.buf = nil
@@ -82,21 +106,34 @@ func (r *Reader) fetchNext(ctx context.Context) error {
 	if remaining := r.totalSize - r.offset; remaining < want {
 		want = remaining
 	}
-	row := r.pool.QueryRow(ctx,
-		`SELECT pg_read_binary_file($1, $2, $3, true)`,
-		r.path, r.offset, want)
-	var chunk []byte
-	if err := row.Scan(&chunk); err != nil {
-		return fmt.Errorf("readbinary: pg_read_binary_file %s @%d len=%d: %w",
-			r.path, r.offset, want, err)
+	missing, chunk, err := r.readChunk(ctx, r.offset, want)
+	if err != nil {
+		return err
 	}
-	if len(chunk) == 0 && r.offset < r.totalSize {
+	if missing {
+		return ErrVanished
+	}
+	if len(chunk) == 0 {
 		return errors.New("readbinary: unexpected empty chunk")
 	}
 	r.buf = chunk
 	r.bufPos = 0
 	r.offset += int64(len(chunk))
 	return nil
+}
+
+// readChunk runs one pg_read_binary_file call. missing distinguishes a
+// file that is gone (SQL NULL) from an empty read, which the bytea
+// alone cannot.
+func (r *Reader) readChunk(ctx context.Context, offset, length int64) (missing bool, chunk []byte, err error) {
+	row := r.pool.QueryRow(ctx,
+		`SELECT f IS NULL, coalesce(f, ''::bytea) FROM pg_read_binary_file($1, $2, $3, true) AS f`,
+		r.path, offset, length)
+	if err := row.Scan(&missing, &chunk); err != nil {
+		return false, nil, fmt.Errorf("readbinary: pg_read_binary_file %s @%d len=%d: %w",
+			r.path, offset, length, err)
+	}
+	return missing, chunk, nil
 }
 
 // Close releases the Reader's working buffer (the pool is not owned).
@@ -113,28 +150,28 @@ type FileEntry struct {
 	Size int64
 }
 
-// ListPGData walks the cluster's PGDATA recursively, returning every
-// regular file the caller needs to back up. The exclusion list
-// matches PG's basebackup excludes (pg_wal, postmaster.pid, etc.) — the
-// operator's archive_command is responsible for WAL.
-//
-// Implementation: a recursive CTE that only descends into directories
-// (filtered via pg_stat_file().isdir), with explicit excludes for
-// runtime-only PG paths.
-func ListPGData(ctx context.Context, pool *pgxpool.Pool) ([]FileEntry, error) {
-	const sql = `
-WITH RECURSIVE walked(path, depth, isdir, size) AS (
-    SELECT
-        ''::text,
-        0,
-        true,
-        0::bigint
+// pgDataWalk is the recursive CTE both listings share. It descends
+// from data_directory and applies the exclusions of PostgreSQL's own
+// base backup (src/backend/backup/basebackup.c): entries starting with
+// pgsql_tmp or pg_internal.init and the fixed set of runtime files are
+// dropped at every depth, while pg_wal and the directories whose
+// contents PostgreSQL skips (pg_replslot, pg_stat_tmp, ...) are listed
+// but not entered, so restore recreates them empty. The recurse column
+// carries that decision into the next iteration. This is the one list
+// that has to be hardcoded: PostgreSQL defines it, not the cluster.
+const pgDataWalk = `
+WITH RECURSIVE walked(path, depth, isdir, size, recurse) AS (
+    SELECT ''::text, 0, true, 0::bigint, true
   UNION ALL
     SELECT
         full_path,
         walked.depth + 1,
         st.isdir,
-        st.size
+        st.size,
+        st.isdir
+            AND full_path <> 'pg_wal'
+            AND entry NOT IN ('pg_dynshmem', 'pg_notify', 'pg_replslot', 'pg_serial',
+                              'pg_snapshots', 'pg_stat_tmp', 'pg_subtrans')
     FROM walked,
          LATERAL pg_ls_dir(
              CASE WHEN walked.path = ''
@@ -151,15 +188,22 @@ WITH RECURSIVE walked(path, depth, isdir, size) AS (
              true
          ) AS st
     WHERE walked.isdir
+      AND walked.recurse
       AND walked.depth < 12
-      AND full_path NOT LIKE 'pg_wal%'
-      AND full_path NOT IN ('postmaster.pid', 'postmaster.opts', 'pg_internal.init')
+      AND NOT starts_with(entry, 'pgsql_tmp')
+      AND NOT starts_with(entry, 'pg_internal.init')
+      AND entry NOT IN ('.DS_Store', 'postgresql.auto.conf.tmp', 'current_logfiles.tmp',
+                        'backup_label', 'tablespace_map', 'backup_manifest',
+                        'postmaster.pid', 'postmaster.opts')
 )
-SELECT path, size
-FROM walked
-WHERE path <> '' AND NOT isdir
 `
-	rows, err := pool.Query(ctx, sql)
+
+// ListPGData walks the cluster's PGDATA and returns every regular file
+// that PostgreSQL's own base backup would include. WAL is left out
+// because archive_command is responsible for it. Requires
+// pg_read_server_files membership.
+func ListPGData(ctx context.Context, pool *pgxpool.Pool) ([]FileEntry, error) {
+	rows, err := pool.Query(ctx, pgDataWalk+`SELECT path, size FROM walked WHERE path <> '' AND NOT isdir`)
 	if err != nil {
 		return nil, fmt.Errorf("readbinary: ListPGData query: %w", err)
 	}
@@ -180,45 +224,13 @@ WHERE path <> '' AND NOT isdir
 	return out, nil
 }
 
-// ListPGDataDirs walks PGDATA and returns every directory PG expects to
-// exist on startup but that contains no regular files at backup time
-// (pg_notify, pg_replslot, pg_serial, pg_snapshots, pg_stat_tmp, etc.).
-// Restore mkdirs these so PG's startup checks pass — they're absent from
-// ListPGData (which yields only files) precisely because they're empty.
+// ListPGDataDirs returns every directory under PGDATA that the backup
+// keeps, including the ones PostgreSQL expects to exist on startup but
+// whose contents are not backed up (pg_wal, pg_replslot, pg_notify,
+// ...). Restore recreates them because ListPGData yields files only, so
+// parent-directory creation never covers an empty directory.
 func ListPGDataDirs(ctx context.Context, pool *pgxpool.Pool) ([]string, error) {
-	const sql = `
-WITH RECURSIVE walked(path, depth, isdir) AS (
-    SELECT ''::text, 0, true
-  UNION ALL
-    SELECT
-        full_path,
-        walked.depth + 1,
-        st.isdir
-    FROM walked,
-         LATERAL pg_ls_dir(
-             CASE WHEN walked.path = ''
-                  THEN current_setting('data_directory')
-                  ELSE current_setting('data_directory') || '/' || walked.path
-             END,
-             true, false
-         ) AS entry,
-         LATERAL (SELECT
-             CASE WHEN walked.path = '' THEN entry ELSE walked.path || '/' || entry END
-                  AS full_path) AS p,
-         LATERAL pg_stat_file(
-             current_setting('data_directory') || '/' || full_path,
-             true
-         ) AS st
-    WHERE walked.isdir
-      AND walked.depth < 12
-      AND full_path NOT LIKE 'pg_wal%'
-)
-SELECT path
-FROM walked
-WHERE path <> '' AND isdir
-ORDER BY path
-`
-	rows, err := pool.Query(ctx, sql)
+	rows, err := pool.Query(ctx, pgDataWalk+`SELECT path FROM walked WHERE path <> '' AND isdir ORDER BY path`)
 	if err != nil {
 		return nil, fmt.Errorf("readbinary: ListPGDataDirs query: %w", err)
 	}

@@ -254,6 +254,11 @@ func (w *Worker) StreamFile(req *rpc.StreamFileRequest, resp *rpc.StreamFileResp
 
 	full := filepath.Join(w.pgDataPath, filepath.FromSlash(req.Path))
 	f, err := os.Open(full) //nolint:gosec // path validated above; $PGDATA is operator-supplied
+	if errors.Is(err, os.ErrNotExist) {
+		resp.Path = req.Path
+		resp.Vanished = true
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("open %s: %w", full, err)
 	}
@@ -328,6 +333,11 @@ func (w *Worker) StreamChunk(req *rpc.StreamChunkRequest, resp *rpc.StreamChunkR
 
 	full := filepath.Join(w.pgDataPath, filepath.FromSlash(req.Path))
 	f, err := os.Open(full) //nolint:gosec // path validated above
+	if errors.Is(err, os.ErrNotExist) {
+		resp.Path = req.Path
+		resp.Vanished = true
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("open %s: %w", full, err)
 	}
