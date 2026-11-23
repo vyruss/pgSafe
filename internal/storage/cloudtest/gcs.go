@@ -96,6 +96,7 @@ func createBucketHTTP(t *testing.T, endpointURL, bucket string) {
 		t.Fatalf("build bucket-create req: %v", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Close = true // see updatePublicHost
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("create bucket: %v", err)
@@ -118,6 +119,9 @@ func updatePublicHost(t *testing.T, endpointURL, hostPort string) {
 		t.Fatalf("build config req: %v", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	// Docker can give a later container the same host port, and a pooled
+	// connection to this one would then be reused against it and fail.
+	req.Close = true
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("set externalUrl: %v", err)
