@@ -1,4 +1,4 @@
-// Package cloudtest spins up cloud-storage emulators (MinIO for S3, Azurite
+// Package cloudtest spins up cloud-storage emulators (RustFS for S3, Azurite
 // for Azure Blob, fake-gcs-server for GCS, OpenSSH for SFTP) under
 // testcontainers-go for use in pgSafe integration tests.
 //

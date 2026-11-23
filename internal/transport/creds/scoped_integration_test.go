@@ -8,9 +8,8 @@
 //
 //	Backend     Round-trip?     Reason
 //	---------   -------------   --------------------------------------------
-//	S3 STS      real-cloud      MinIO's STS endpoint requires per-image
-//	                            config the testcontainers minio module
-//	                            doesn't enable. PGSAFE_REAL_CLOUD=1 gate.
+//	S3 STS      real-cloud      The RustFS emulator is not set up as an
+//	                            STS endpoint. PGSAFE_REAL_CLOUD=1 gate.
 //	Azure SAS   structural      Real-cloud is HTTPS-only; Azurite is
 //	                            HTTP-only. We REFUSE to relax MintAzureSAS
 //	                            to allow HTTP — that would let workers
@@ -186,12 +185,11 @@ func TestSFTPKeyRoundTrip(t *testing.T) {
 // TestS3STSDocumentedAsRealCloudOnly is a no-op test that documents the
 // scope decision via t.Skip. The mint code path is unit-tested in
 // creds_test.go (rejection of misconfigured inputs); a real STS round-trip
-// requires either real AWS credentials (PGSAFE_REAL_CLOUD=1) or per-image
-// MinIO STS configuration that isn't part of the testcontainers minio
-// module's defaults. Lands in the v0.3.x real-cloud validation pass.
+// requires real AWS credentials (PGSAFE_REAL_CLOUD=1), because the RustFS
+// emulator is not set up as an STS endpoint.
 func TestS3STSDocumentedAsRealCloudOnly(t *testing.T) {
 	if os.Getenv("PGSAFE_REAL_CLOUD") != "1" {
-		t.Skip("S3 STS round-trip requires real AWS credentials (set PGSAFE_REAL_CLOUD=1) or extended MinIO STS setup")
+		t.Skip("S3 STS round-trip requires real AWS credentials (set PGSAFE_REAL_CLOUD=1)")
 	}
 	t.Fatal("PGSAFE_REAL_CLOUD=1 set but TestS3STSDocumentedAsRealCloudOnly is not yet implemented")
 }
