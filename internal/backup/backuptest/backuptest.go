@@ -15,11 +15,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"os"
 	"path"
+	"path/filepath"
 	"time"
 
 	"github.com/vyruss/pgsafe/internal/manifest"
 	"github.com/vyruss/pgsafe/internal/storage"
+	"github.com/vyruss/pgsafe/internal/wal/archive"
 )
 
 // Builder synthesizes backups one at a time. Each Add* call writes the
@@ -38,6 +41,13 @@ type Builder struct {
 // Open()-ed.
 func New(ctx context.Context, b storage.Backend, server string) *Builder {
 	return &Builder{ctx: ctx, backend: b, server: server, nextLSN: 0x3000028}
+}
+
+// SetNextLSN makes the next backup start at lsn, so a test can place a
+// backup anywhere in the WAL, including above 1/00000000 where a segment
+// name's log and segment fields both change.
+func (b *Builder) SetNextLSN(lsn manifest.LSN) {
+	b.nextLSN = uint64(lsn)
 }
 
 // AddFull writes one full backup to the backend with a sidecar timestamped
@@ -62,22 +72,24 @@ func (b *Builder) AddOrphanedIncremental(at time.Time, fakeParent string) string
 	return b.AddIncremental(fakeParent, at, "")
 }
 
-// AddWALSegment writes a sentinel WAL segment file at wal/<TLI>/<seg>
-// with the given byte contents. Used by retention tests that check
-// WAL pruning past OldestNeededLSN.
-func (b *Builder) AddWALSegment(timeline uint32, segName string, body []byte) {
-	key := fmt.Sprintf("wal/%08X/%s", timeline, segName)
-	wc, err := b.backend.Put(b.ctx, key)
+// AddWALFile archives one file PostgreSQL hands to archive_command (a
+// segment, or a .partial, .backup or .history file) through
+// archive.Push, so it is stored under the same wal/<TLI>/<name>-<sha256>
+// key `pgsafe archive-push` uses. Returns that key.
+func (b *Builder) AddWALFile(timeline uint32, name string, body []byte) string {
+	dir, err := os.MkdirTemp("", "backuptest-wal-")
 	if err != nil {
-		panic(fmt.Sprintf("backuptest: Put %s: %v", key, err))
+		panic(fmt.Sprintf("backuptest: MkdirTemp: %v", err))
 	}
-	if _, err := wc.Write(body); err != nil {
-		_ = wc.Close()
-		panic(fmt.Sprintf("backuptest: Write %s: %v", key, err))
+	defer func() { _ = os.RemoveAll(dir) }()
+	src := filepath.Join(dir, name)
+	if err := os.WriteFile(src, body, 0o600); err != nil {
+		panic(fmt.Sprintf("backuptest: write %s: %v", src, err))
 	}
-	if err := wc.Close(); err != nil {
-		panic(fmt.Sprintf("backuptest: Close %s: %v", key, err))
+	if err := archive.Push(b.ctx, b.backend, timeline, src); err != nil {
+		panic(fmt.Sprintf("backuptest: archive.Push %s: %v", name, err))
 	}
+	return archive.SegmentKey(timeline, name, sha256.Sum256(body))
 }
 
 // write does the actual sidecar+manifest emit for one backup.

@@ -43,7 +43,7 @@ pgsafe [--config <path>] [--server <name>] [--log-level <level>] [--log-format <
 - `pgsafe restore --target <dir>` — restore a backup. Supports parallel file copy (`--workers`), tablespace remap (`--tablespace OID=PATH`, repeatable), PITR (`--target-time` / `--target-xid` / `--target-lsn` / `--target-name`, mutually exclusive, with `--target-action pause|promote|shutdown`), incremental chain combination via `pg_combinebackup`, and standby-signal generation (`--standby`). By default `restore_command` runs the same pgsafe binary's `archive-get` against the same `--config` and only the backup's own WAL segments are pre-staged; pass `--restore-command /bin/false` for a target without pgsafe, which stages the whole WAL archive into `pg_wal` instead.
 - `pgsafe info [--json]` — list backups in the storage.
 - `pgsafe verify [--backup-id <id>]` — re-hash stored files against the manifest; exit code 5 on mismatch.
-- `pgsafe prune [--dry-run]` — apply retention rules and delete expirable backups + WAL.
+- `pgsafe prune --keep-<rule> N [--dry-run]` — apply retention rules and delete expirable backups + WAL.
 - `pgsafe check [--json]` — operator-diagnosis battery (storage reachable, sidecars decodable, chain integrity, WAL coverage, archive_command, standby coordination).
 - `pgsafe annotate <backup-id> --note "..."` — annotate a backup with operator notes carried in the sidecar.
 - `pgsafe archive-push <segment-path>` — WAL push, intended for PostgreSQL's `archive_command`.
@@ -193,22 +193,22 @@ Exit code 5 if any mismatch is found.
 
 ### Prune old backups
 
-```yaml
-# Retention policy in pgsafe.yml
-retention:
-  keep_fulls: 4           # keep the 4 most recent full-backup chains
-  keep_full_age: 30d      # OR keep everything newer than 30 days
-  keep_daily: 7           # daily slot: one full per day for 7 days
-  keep_weekly: 4          # weekly slot
-  keep_monthly: 12        # monthly slot
-```
+The retention policy is given as flags. A chain (a full backup and its incrementals) is kept when any rule keeps it:
+
+| Flag | Keeps |
+|---|---|
+| `--keep-fulls N` | the N most recent chains |
+| `--keep-age 720h` | chains whose full backup is younger than the duration |
+| `--keep-daily N` | one chain per day for the past N days |
+| `--keep-weekly N` | one chain per week for the past N weeks |
+| `--keep-monthly N` | one chain per month for the past N months |
 
 ```sh
-pgsafe prune --config pgsafe.yml --dry-run   # preview
-pgsafe prune --config pgsafe.yml             # execute
+pgsafe prune --config pgsafe.yml --keep-fulls 4 --dry-run   # preview
+pgsafe prune --config pgsafe.yml --keep-fulls 4             # execute
 ```
 
-Prune also removes WAL segments older than the oldest surviving backup's start LSN. Exit code 8 if the policy would violate chain integrity.
+Prune also removes every archived WAL file before the start segment of the oldest backup it keeps: segments, `.partial` and `.backup` files, and the `.tmp` objects an interrupted `archive-push` leaves behind. Timeline `.history` files are kept. On S3 the objects are deleted with multi-object delete requests of up to 1,000 keys each. Without a `--keep-*` flag prune deletes nothing and exits with code 8.
 
 ### Operator health check
 

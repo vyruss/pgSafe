@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
+	"sort"
 	"testing"
 	"time"
 
@@ -107,14 +109,16 @@ func TestPruneDryRunReportsButPreservesEverything(t *testing.T) {
 	}
 }
 
-// TestPruneWALRespectsOldestNeededLSN: WAL segments with end-LSN
-// older than OldestNeededLSN are deleted; segments at or beyond it
-// survive.
-func TestPruneWALRespectsOldestNeededLSN(t *testing.T) {
+// TestPruneWALDeletesArchivedFilesBeforeTheKeptBackup: every archived
+// object named after a segment before the kept backup's start segment
+// (segments on any timeline, .backup files, and the .tmp object an
+// interrupted archive-push leaves behind) is deleted. The start segment,
+// everything after it and timeline .history files stay. --dry-run
+// reports the same objects and deletes none of them.
+func TestPruneWALDeletesArchivedFilesBeforeTheKeptBackup(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	root := t.TempDir()
-	b, err := posix.New(posix.Options{Root: root})
+	b, err := posix.New(posix.Options{Root: t.TempDir()})
 	if err != nil {
 		t.Fatalf("posix.New: %v", err)
 	}
@@ -124,15 +128,34 @@ func TestPruneWALRespectsOldestNeededLSN(t *testing.T) {
 	bb := backuptest.New(ctx, b, "demo")
 	t0 := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
 	bb.AddFull(t0, "")
-	survivor := bb.AddFull(t0.Add(48*time.Hour), "")
+	bb.AddFull(t0.Add(48*time.Hour), "") // kept; starts at 0/3200028, in segment 000000010000000000000003
 
-	// Inject 3 WAL segments. The synthetic builder's nextLSN starts
-	// at 0x3000028, so segments at LSN ranges far below survivor's
-	// StartLSN should be pruned. Timeline=1; the "future" segment
-	// has a lex-greater name than the cutoff and must survive.
-	bb.AddWALSegment(1, "000000010000000000000001", []byte("seg1")) // very old
-	bb.AddWALSegment(1, "000000010000000000000002", []byte("seg2")) // old
-	bb.AddWALSegment(1, "00000001FFFFFFFFFFFFFFFF", []byte("seg3")) // way in the future
+	seg2 := bb.AddWALFile(1, "000000010000000000000002", []byte("seg2"))
+	staleTmp := seg2 + ".0123456789abcdef.tmp"
+	w, err := b.Put(ctx, staleTmp)
+	if err != nil {
+		t.Fatalf("Put %s: %v", staleTmp, err)
+	}
+	if _, err := w.Write([]byte("interrupted push")); err != nil {
+		t.Fatalf("Write %s: %v", staleTmp, err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close %s: %v", staleTmp, err)
+	}
+	gone := []string{
+		bb.AddWALFile(1, "000000010000000000000001", []byte("seg1")),
+		seg2,
+		bb.AddWALFile(1, "000000010000000000000002.00000028.backup", []byte("older backup")),
+		staleTmp,
+		bb.AddWALFile(2, "000000020000000000000002", []byte("tli2 seg2")),
+	}
+	kept := []string{
+		bb.AddWALFile(1, "000000010000000000000003", []byte("seg3")),
+		bb.AddWALFile(1, "000000010000000000000003.00200028.backup", []byte("kept backup")),
+		bb.AddWALFile(1, "0000000100000001000000A0", []byte("later log file")),
+		bb.AddWALFile(2, "00000002.history", []byte("1\t0/3300000\tno recovery target specified\n")),
+	}
+	sort.Strings(gone)
 
 	recs, _, err := info.List(ctx, b)
 	if err != nil {
@@ -142,20 +165,90 @@ func TestPruneWALRespectsOldestNeededLSN(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Evaluate: %v", err)
 	}
-	if uint64(plan.OldestNeededLSN) == 0 {
-		t.Fatalf("OldestNeededLSN = 0; expected non-zero (kept chain rooted at %s)", survivor)
+
+	dry, err := retention.Prune(ctx, b, plan, true)
+	if err != nil {
+		t.Fatalf("Prune dry-run: %v", err)
+	}
+	sort.Strings(dry.WALSegmentsDeleted)
+	if !slices.Equal(dry.WALSegmentsDeleted, gone) {
+		t.Errorf("dry-run WAL list = %v, want %v", dry.WALSegmentsDeleted, gone)
+	}
+	for _, k := range gone {
+		if _, err := b.Stat(ctx, k); err != nil {
+			t.Errorf("dry-run deleted %s: %v", k, err)
+		}
 	}
 
 	res, err := retention.Prune(ctx, b, plan, false)
 	if err != nil {
 		t.Fatalf("Prune: %v", err)
 	}
-	if len(res.WALSegmentsDeleted) == 0 {
-		t.Errorf("WALSegmentsDeleted = 0; expected the very-old segment to be pruned")
+	sort.Strings(res.WALSegmentsDeleted)
+	if !slices.Equal(res.WALSegmentsDeleted, gone) {
+		t.Errorf("WAL deleted = %v, want %v", res.WALSegmentsDeleted, gone)
 	}
-	// The "way in the future" segment must survive.
-	if _, err := b.Stat(ctx, "wal/00000001/00000001FFFFFFFFFFFFFFFF"); err != nil {
-		t.Errorf("future WAL segment unexpectedly deleted: %v", err)
+	for _, k := range gone {
+		if _, err := b.Stat(ctx, k); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s still exists after prune; err=%v", k, err)
+		}
+	}
+	for _, k := range kept {
+		if _, err := b.Stat(ctx, k); err != nil {
+			t.Errorf("%s deleted by prune: %v", k, err)
+		}
+	}
+}
+
+// TestPruneWALAboveTheFirstLogFile: a WAL file name holds the log number
+// and the segment within that log as separate 8-digit hex fields, so the
+// kept backup starting at 1A/2B000028 is in segment
+// 000000010000001A0000002B, and 0000000100000019000000FF is older than it.
+func TestPruneWALAboveTheFirstLogFile(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	b, err := posix.New(posix.Options{Root: t.TempDir()})
+	if err != nil {
+		t.Fatalf("posix.New: %v", err)
+	}
+	if err := b.Open(ctx); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	bb := backuptest.New(ctx, b, "demo")
+	t0 := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+	bb.AddFull(t0, "")
+	bb.SetNextLSN(0x1A2B000028)
+	bb.AddFull(t0.Add(48*time.Hour), "")
+	gone := []string{
+		bb.AddWALFile(1, "0000000100000019000000FF", []byte("19/FF")),
+		bb.AddWALFile(1, "000000010000001A0000002A", []byte("1A/2A")),
+	}
+	kept := []string{
+		bb.AddWALFile(1, "000000010000001A0000002B", []byte("1A/2B")),
+		bb.AddWALFile(1, "000000010000001B00000000", []byte("1B/00")),
+	}
+	sort.Strings(gone)
+
+	recs, _, err := info.List(ctx, b)
+	if err != nil {
+		t.Fatalf("info.List: %v", err)
+	}
+	plan, err := retention.Evaluate(recs, retention.Policy{KeepFulls: 1, Now: t0.Add(72 * time.Hour)})
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	res, err := retention.Prune(ctx, b, plan, false)
+	if err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	sort.Strings(res.WALSegmentsDeleted)
+	if !slices.Equal(res.WALSegmentsDeleted, gone) {
+		t.Errorf("WAL deleted = %v, want %v", res.WALSegmentsDeleted, gone)
+	}
+	for _, k := range kept {
+		if _, err := b.Stat(ctx, k); err != nil {
+			t.Errorf("%s deleted by prune: %v", k, err)
+		}
 	}
 }
 

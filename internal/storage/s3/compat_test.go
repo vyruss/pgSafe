@@ -3,9 +3,12 @@ package s3_test
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -74,6 +77,132 @@ func TestS3PutOmitsAWSChecksumExtensions(t *testing.T) {
 				req.Method, req.URL.Path)
 		}
 	}
+}
+
+// TestS3DeleteManySendsOneRequestPer1000Keys: 2,500 paths go out as
+// three DeleteObjects requests of 1,000, 1,000 and 500 keys, in order,
+// each key under the storage prefix, in quiet mode.
+func TestS3DeleteManySendsOneRequestPer1000Keys(t *testing.T) {
+	t.Parallel()
+	stub := newDeleteObjectsStub(t, emptyDeleteResult)
+	b := newDeleteTestBackend(t, stub.URL)
+
+	paths := make([]string, 2500)
+	for i := range paths {
+		paths[i] = fmt.Sprintf("wal/00000001/%024X", i)
+	}
+	if err := b.DeleteMany(context.Background(), paths); err != nil {
+		t.Fatalf("DeleteMany: %v", err)
+	}
+
+	reqs := stub.batches()
+	if len(reqs) != 3 {
+		t.Fatalf("DeleteObjects requests = %d, want 3", len(reqs))
+	}
+	var sent []string
+	for i, want := range []int{1000, 1000, 500} {
+		if got := len(reqs[i].Objects); got != want {
+			t.Errorf("request %d has %d keys, want %d", i, got, want)
+		}
+		if !reqs[i].Quiet {
+			t.Errorf("request %d is not in quiet mode", i)
+		}
+		for _, o := range reqs[i].Objects {
+			sent = append(sent, o.Key)
+		}
+	}
+	for i, p := range paths {
+		if sent[i] != "pfx/"+p {
+			t.Fatalf("key %d = %q, want %q", i, sent[i], "pfx/"+p)
+		}
+	}
+}
+
+func TestS3DeleteManyWithNoPathsSendsNothing(t *testing.T) {
+	t.Parallel()
+	stub := newDeleteObjectsStub(t, emptyDeleteResult)
+	b := newDeleteTestBackend(t, stub.URL)
+	if err := b.DeleteMany(context.Background(), nil); err != nil {
+		t.Fatalf("DeleteMany: %v", err)
+	}
+	if n := len(stub.batches()); n != 0 {
+		t.Errorf("DeleteObjects requests = %d, want 0", n)
+	}
+}
+
+// TestS3DeleteManyReturnsPerKeyFailures: a 200 response listing failed
+// keys is an error naming the storage-relative path and the S3 code.
+func TestS3DeleteManyReturnsPerKeyFailures(t *testing.T) {
+	t.Parallel()
+	stub := newDeleteObjectsStub(t, `<?xml version="1.0" encoding="UTF-8"?>
+<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Error><Key>pfx/b</Key><Code>AccessDenied</Code><Message>Access Denied</Message></Error></DeleteResult>`)
+	b := newDeleteTestBackend(t, stub.URL)
+	err := b.DeleteMany(context.Background(), []string{"a", "b"})
+	if err == nil {
+		t.Fatal("DeleteMany returned nil; want the per-key failure")
+	}
+	for _, want := range []string{`"b"`, "AccessDenied"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %s", err, want)
+		}
+	}
+}
+
+const emptyDeleteResult = `<?xml version="1.0" encoding="UTF-8"?>
+<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"></DeleteResult>`
+
+// deleteRequest is the XML body of one DeleteObjects request.
+type deleteRequest struct {
+	Objects []struct {
+		Key string `xml:"Key"`
+	} `xml:"Object"`
+	Quiet bool `xml:"Quiet"`
+}
+
+// deleteObjectsStub answers POST ?delete with a fixed DeleteResult body
+// and records each parsed request.
+type deleteObjectsStub struct {
+	*httptest.Server
+	mu   sync.Mutex
+	reqs []deleteRequest
+}
+
+func newDeleteObjectsStub(t *testing.T, result string) *deleteObjectsStub {
+	t.Helper()
+	s := &deleteObjectsStub{}
+	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || !r.URL.Query().Has("delete") {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var req deleteRequest
+		if err := xml.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode DeleteObjects body: %v", err)
+		}
+		s.mu.Lock()
+		s.reqs = append(s.reqs, req)
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = io.WriteString(w, result)
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+func (s *deleteObjectsStub) batches() []deleteRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.reqs)
+}
+
+func newDeleteTestBackend(t *testing.T, endpoint string) *s3.Backend {
+	t.Helper()
+	b, err := s3.New(s3.Options{Client: newCompatTestClient(t, endpoint), Bucket: "pgsafe-compat", Prefix: "pfx"})
+	if err != nil {
+		t.Fatalf("s3.New: %v", err)
+	}
+	return b
 }
 
 // s3CaptureStub is an httptest.Server that records every incoming

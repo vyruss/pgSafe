@@ -4,6 +4,7 @@ package pgtest_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -46,6 +47,27 @@ func TestStartPGAcrossVersions(t *testing.T) {
 				t.Errorf("server reports major %q, want %q (full = %s)", majorPrefix, expected, serverVersion)
 			}
 		})
+	}
+}
+
+// TestStartPGFromWALFile: the cluster is already writing the requested WAL
+// file, above 1/00000000, when the test first connects.
+func TestStartPGFromWALFile(t *testing.T) {
+	t.Parallel()
+	pg := pgtest.StartPGFromWALFile(t, 18, "000000010000001A00000000")
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, pg.SuperDSN)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer func() { _ = conn.Close(ctx) }()
+
+	var walFile string
+	if err := conn.QueryRow(ctx, `SELECT pg_walfile_name(pg_current_wal_lsn())`).Scan(&walFile); err != nil {
+		t.Fatalf("pg_walfile_name: %v", err)
+	}
+	if !strings.HasPrefix(walFile, "000000010000001A") {
+		t.Errorf("current WAL file = %s, want one in log 000000010000001A", walFile)
 	}
 }
 

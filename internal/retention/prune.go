@@ -4,10 +4,11 @@ import (
 	"context"
 	"fmt"
 	"path"
-	"strings"
 
+	"github.com/vyruss/pgsafe/internal/backup"
 	"github.com/vyruss/pgsafe/internal/manifest"
 	"github.com/vyruss/pgsafe/internal/storage"
+	"github.com/vyruss/pgsafe/internal/wal/archive"
 )
 
 // DefaultWALSegmentSize is the byte size used to translate
@@ -23,12 +24,10 @@ type PruneResult struct {
 	WALSegmentsDeleted []string `json:"wal_segments_deleted,omitempty"`
 }
 
-// Prune executes a Plan against the storage backend. Each expirable
-// backup directory is enumerated and deleted file-by-file (the only
-// mutating operation `prune` performs); afterwards WAL segments older
-// than Plan.OldestNeededLSN are pruned. Errors deleting individual
-// files are wrapped with the file path so operators can see which
-// objects survived.
+// Prune executes a Plan against the storage backend: it deletes every
+// file of each expirable backup, then the archived WAL before
+// Plan.OldestNeededLSN. Deletes go through storage.DeleteAll, which uses
+// the backend's batch delete when it has one.
 //
 // dryRun=true returns a fully-populated PruneResult describing what
 // WOULD be deleted, without touching the backend.
@@ -39,14 +38,16 @@ func Prune(ctx context.Context, b storage.Backend, plan Plan, dryRun bool) (Prun
 		if err != nil {
 			return res, fmt.Errorf("prune: list %s: %w", id, err)
 		}
-		for _, fi := range files {
-			if !dryRun {
-				if err := b.Delete(ctx, fi.Path); err != nil {
-					return res, fmt.Errorf("prune: delete %s: %w", fi.Path, err)
-				}
-			}
-			res.FilesDeleted++
+		paths := make([]string, len(files))
+		for i, fi := range files {
+			paths[i] = fi.Path
 		}
+		if !dryRun {
+			if err := storage.DeleteAll(ctx, b, paths); err != nil {
+				return res, fmt.Errorf("prune: delete backup %s: %w", id, err)
+			}
+		}
+		res.FilesDeleted += len(paths)
 		res.BackupsDeleted = append(res.BackupsDeleted, id)
 	}
 	walDeleted, err := pruneWAL(ctx, b, plan.OldestNeededLSN, dryRun)
@@ -57,13 +58,14 @@ func Prune(ctx context.Context, b storage.Backend, plan Plan, dryRun bool) (Prun
 	return res, nil
 }
 
-// pruneWAL enumerates wal/<TLI>/<segment> entries and deletes any
-// whose segment name lex-precedes the cutoff for that timeline.
-// Lex-compare on 24-hex segment names equals chronological order
-// within a timeline (PG's name format guarantees it). Across
-// timelines the comparison is per-timeline-bounded; older timelines'
-// segments stay until any kept backup that needs them is itself
-// expired.
+// pruneWAL deletes every archived object under wal/ that belongs to a
+// segment before the one holding oldest. An object's segment is the
+// first 24 characters of its name, which covers segments, .partial and
+// .backup files, and the .tmp object an interrupted archive-push leaves
+// behind; .history files do not start with a segment name and are kept.
+// Characters 9 to 24 are the log number and the segment within that log,
+// so comparing them with the same characters of the name of the segment
+// holding oldest orders segments on every timeline.
 //
 // oldest=0 means "no kept backups" — refuse to prune WAL in that
 // case (the operator would lose every restore point).
@@ -75,70 +77,18 @@ func pruneWAL(ctx context.Context, b storage.Backend, oldest manifest.LSN, dryRu
 	if err != nil {
 		return nil, fmt.Errorf("prune: list wal: %w", err)
 	}
-	type tliCutoff struct{ name string }
-	cutoffs := map[uint32]tliCutoff{}
-	var deleted []string
+	cutoff := backup.WALSegmentName(0, oldest, DefaultWALSegmentSize)[8:]
+	var doomed []string
 	for _, fi := range walEntries {
-		base := path.Base(fi.Path)
-		if len(base) != 24 {
-			continue
-		}
-		// Parse timeline from the path's parent directory if present
-		// (`wal/<TLI>/<seg>`); otherwise the segment's first 8 hex
-		// chars are the timeline.
-		tli, segSegOK := parseTimelineFromPath(fi.Path)
-		if !segSegOK {
-			continue
-		}
-		cut, ok := cutoffs[tli]
-		if !ok {
-			cutSeg := walSegmentNameForTimeline(tli, oldest)
-			cut = tliCutoff{name: cutSeg}
-			cutoffs[tli] = cut
-		}
-		if base >= cut.name {
-			continue
-		}
-		if !dryRun {
-			if err := b.Delete(ctx, fi.Path); err != nil {
-				return deleted, fmt.Errorf("prune: delete wal %s: %w", fi.Path, err)
-			}
-		}
-		deleted = append(deleted, fi.Path)
-	}
-	return deleted, nil
-}
-
-// parseTimelineFromPath returns the timeline embedded in the path
-// `wal/<TLI>/<seg>` (preferred, since the storage layout uses it) or
-// in the segment basename's first 8 hex characters (fallback). The
-// boolean is false for paths that don't look like WAL segments at all.
-func parseTimelineFromPath(p string) (uint32, bool) {
-	parts := strings.Split(p, "/")
-	if len(parts) >= 3 && parts[0] == "wal" {
-		var tli uint32
-		if _, err := fmt.Sscanf(parts[len(parts)-2], "%X", &tli); err == nil {
-			return tli, true
+		name := path.Base(fi.Path)
+		if len(name) >= 24 && archive.IsSegmentName(name[:24]) && name[8:24] < cutoff {
+			doomed = append(doomed, fi.Path)
 		}
 	}
-	base := path.Base(p)
-	if len(base) != 24 {
-		return 0, false
+	if !dryRun {
+		if err := storage.DeleteAll(ctx, b, doomed); err != nil {
+			return nil, fmt.Errorf("prune: delete wal: %w", err)
+		}
 	}
-	var tli uint32
-	if _, err := fmt.Sscanf(base[:8], "%X", &tli); err != nil {
-		return 0, false
-	}
-	return tli, true
-}
-
-// walSegmentNameForTimeline computes the cutoff segment name for a
-// given timeline + LSN at the default segment size. Inlined rather
-// than depending on `internal/backup` to keep the dependency graph
-// flat (retention is the leaf evaluator).
-func walSegmentNameForTimeline(tli uint32, lsn manifest.LSN) string {
-	segNo := uint64(lsn) / uint64(DefaultWALSegmentSize)
-	hi := uint32(segNo >> 32)        //nolint:gosec // segment number split by definition
-	lo := uint32(segNo & 0xFFFFFFFF) //nolint:gosec
-	return fmt.Sprintf("%08X%08X%08X", tli, hi, lo)
+	return doomed, nil
 }

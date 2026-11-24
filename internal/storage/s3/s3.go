@@ -23,6 +23,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -311,6 +312,39 @@ func (r *Backend) Delete(ctx context.Context, relPath string) error {
 		Key:    aws.String(key),
 	}); err != nil {
 		return fmt.Errorf("s3: DeleteObject %q: %w", relPath, err)
+	}
+	return nil
+}
+
+// deleteObjectsMax is the S3 API's limit on keys per DeleteObjects request.
+const deleteObjectsMax = 1000
+
+// A Backend that stopped satisfying BatchDeleter would make
+// storage.DeleteAll fall back to one request per object without error.
+var _ storage.BatchDeleter = (*Backend)(nil)
+
+// DeleteMany implements storage.BatchDeleter with one DeleteObjects
+// request per 1,000 keys. S3 reports an absent key as deleted, so it is
+// not an error; a key the store failed to delete is.
+func (r *Backend) DeleteMany(ctx context.Context, relPaths []string) error {
+	for chunk := range slices.Chunk(relPaths, deleteObjectsMax) {
+		ids := make([]types.ObjectIdentifier, len(chunk))
+		for i, p := range chunk {
+			ids[i] = types.ObjectIdentifier{Key: aws.String(r.keyFor(p))}
+		}
+		out, err := r.client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: aws.String(r.bucket),
+			Delete: &types.Delete{Objects: ids, Quiet: aws.Bool(true)},
+		})
+		if err != nil {
+			return fmt.Errorf("s3: DeleteObjects: %w", err)
+		}
+		if len(out.Errors) > 0 {
+			e := out.Errors[0]
+			return fmt.Errorf("s3: DeleteObjects: %d of %d keys not deleted, first %q: %s %s",
+				len(out.Errors), len(chunk), stripStoragePrefix(r.prefix, aws.ToString(e.Key)),
+				aws.ToString(e.Code), aws.ToString(e.Message))
+		}
 	}
 	return nil
 }

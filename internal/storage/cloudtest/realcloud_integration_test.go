@@ -23,6 +23,7 @@ import (
 	"golang.org/x/crypto/ssh"
 	"google.golang.org/api/option"
 
+	"github.com/vyruss/pgsafe/internal/storage"
 	"github.com/vyruss/pgsafe/internal/storage/azure"
 	"github.com/vyruss/pgsafe/internal/storage/gcs"
 	"github.com/vyruss/pgsafe/internal/storage/s3"
@@ -73,9 +74,48 @@ func skipUnlessRealCloud(t *testing.T) {
 }
 
 // TestRealS3RoundTrip exercises the S3 backend against a real AWS-
-// compatible endpoint. Pinned compat-defaults from
-// cmd/pgsafe/s3_client.go are mirrored here.
+// compatible endpoint.
 func TestRealS3RoundTrip(t *testing.T) {
+	roundTrip(t, realS3Backend(t), "real-s3")
+}
+
+// TestRealS3DeleteAll deletes objects through storage.DeleteAll, which
+// sends them in one DeleteObjects request, against the real provider:
+// the provider must accept the request the SDK builds and remove every
+// object, with an absent path not being an error.
+func TestRealS3DeleteAll(t *testing.T) {
+	b := realS3Backend(t)
+	ctx := context.Background()
+	paths := []string{"delete-all/a", "delete-all/b", "delete-all/c"}
+	for _, p := range paths {
+		w, err := b.Put(ctx, p)
+		if err != nil {
+			t.Fatalf("Put %s: %v", p, err)
+		}
+		if _, err := w.Write([]byte(p)); err != nil {
+			t.Fatalf("Write %s: %v", p, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close %s: %v", p, err)
+		}
+	}
+	if err := storage.DeleteAll(ctx, b, append(paths, "delete-all/absent")); err != nil {
+		t.Fatalf("DeleteAll: %v", err)
+	}
+	left, err := b.List(ctx, "delete-all")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(left) != 0 {
+		t.Errorf("%d objects left after DeleteAll, first %q", len(left), left[0].Path)
+	}
+}
+
+// realS3Backend opens the S3 backend at the real endpoint named by the
+// PGSAFE_REAL_S3_* variables, with the compat defaults from
+// cmd/pgsafe/s3_client.go, under a per-run prefix. Skips without them.
+func realS3Backend(t *testing.T) *s3.Backend {
+	t.Helper()
 	skipUnlessRealCloud(t)
 	bucket := os.Getenv("PGSAFE_REAL_S3_BUCKET")
 	region := os.Getenv("PGSAFE_REAL_S3_REGION")
@@ -117,7 +157,7 @@ func TestRealS3RoundTrip(t *testing.T) {
 	if err := b.Open(ctx); err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	roundTrip(t, b, "real-s3")
+	return b
 }
 
 // TestRealAzureRoundTrip exercises the Azure backend against a real

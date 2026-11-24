@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"sort"
@@ -65,6 +66,35 @@ func TestS3PutRoundTrip(t *testing.T) {
 	}
 	if !bytes.Equal(got, body) {
 		t.Errorf("round-trip mismatch: got %q, want %q", got, body)
+	}
+}
+
+// TestS3DeleteManyAcrossBatches: 1,001 objects (two DeleteObjects
+// requests) plus one absent path are deleted against RustFS; an object
+// outside the list stays.
+func TestS3DeleteManyAcrossBatches(t *testing.T) {
+	t.Parallel()
+	r := newStorage(t)
+	ctx := context.Background()
+	paths := make([]string, 1001)
+	for i := range paths {
+		paths[i] = fmt.Sprintf("batch/%04d", i)
+		putBytes(t, r, paths[i], []byte(paths[i]))
+	}
+	putBytes(t, r, "keep/x", []byte("x"))
+
+	if err := r.DeleteMany(ctx, append(paths, "batch/absent")); err != nil {
+		t.Fatalf("DeleteMany: %v", err)
+	}
+	left, err := r.List(ctx, "batch")
+	if err != nil {
+		t.Fatalf("List(batch): %v", err)
+	}
+	if len(left) != 0 {
+		t.Errorf("%d objects left under batch/ after DeleteMany, first %q", len(left), left[0].Path)
+	}
+	if _, err := r.Stat(ctx, "keep/x"); err != nil {
+		t.Errorf("keep/x was deleted: %v", err)
 	}
 }
 

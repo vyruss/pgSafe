@@ -10,7 +10,9 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"io"
+	"os"
 	"time"
 )
 
@@ -51,4 +53,28 @@ type Backend interface {
 	// prune`; it is the only mutating operation introduces beyond
 	// the existing Put/Commit pair.
 	Delete(ctx context.Context, relPath string) error
+}
+
+// BatchDeleter is implemented by backends that can delete many objects
+// in one request. Callers use DeleteAll, which uses it when present.
+type BatchDeleter interface {
+	// DeleteMany removes every object in relPaths. An absent object is
+	// not an error.
+	DeleteMany(ctx context.Context, relPaths []string) error
+}
+
+// DeleteAll removes every object in relPaths: in one DeleteMany call
+// when b is a BatchDeleter, otherwise with one Delete per path, stopping
+// at the first error. An absent object is not an error, so a delete that
+// was interrupted can be run again.
+func DeleteAll(ctx context.Context, b Backend, relPaths []string) error {
+	if bd, ok := b.(BatchDeleter); ok {
+		return bd.DeleteMany(ctx, relPaths)
+	}
+	for _, p := range relPaths {
+		if err := b.Delete(ctx, p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }

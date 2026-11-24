@@ -100,7 +100,7 @@ Module-by-module surfaces (details live in each package's doc comments):
 
 - **`internal/config`** — `Config` struct + named sub-structs, strict YAML decode (`KnownFields(true)`), single `Validate()` seam.
 - **`internal/log`** — `*slog.Logger` factory locked to `json` / `text` formats.
-- **`internal/storage`** — `Backend` interface (`Open` / `Put` / `Commit` / `Get` / `Stat` / `List` / `Delete`); concrete drivers `posix`, `s3`, `azure`, `gcs`, `sftp`; fan-out via `multi`.
+- **`internal/storage`** — `Backend` interface (`Open` / `Put` / `Commit` / `Get` / `Stat` / `List` / `Delete`), the optional `BatchDeleter` interface and `DeleteAll`; concrete drivers `posix`, `s3`, `azure`, `gcs`, `sftp`; fan-out via `multi`.
 - **`internal/filter`** — streaming hash → compress → encrypt pipeline; `compression` (`Codec` + 4 implementations); `encryption` (age); `hash` (SHA-256); `pagechecksum` (PG FNV-1a heap-page validator).
 - **`internal/manifest`** — PG-native `backup_manifest` `Builder` + `Sidecar` (Storage-Metadata.json) + LSN type + INCREMENTAL.* file format.
 - **`internal/pg`** — `Cluster` seam, `conn` (pgxpool wrapper), `identity` (SQL functions only, no on-disk pg_control), `basebackup` (shells out to `pg_basebackup`), `bracket` (Modern PG 15+, Legacy PG 13/14), `readbinary` (`pg_read_binary_file` chunked reads), `walsummary` (PG 17+ WAL summarizer), `pgtest` (testcontainers fixture).
@@ -135,6 +135,7 @@ The reverse path (`Unwrap`) takes ciphertext + identities (not recipients) and y
 - `Put(ctx, relPath) → io.WriteCloser` where `Close` is the durability point. Internally, the temp scheme differs per driver (POSIX writes `<path>.pgsafe-tmp` and renames; S3 uses a `manager.Uploader` over an `io.Pipe`).
 - `Commit(ctx, tmp, final)` is the atomic-rename seam used for the `manifest.tmp → manifest` boundary. Refuses to overwrite an existing `final`. POSIX: `rename(2)` + `fsync(parent dir)`. Object stores: conditional copy + delete.
 - `Get` / `Stat` / `List` / `Delete` are straightforward; `List` excludes the sibling `wal/` directory from the recursive walk so callers iterate it explicitly when needed.
+- `storage.DeleteAll(ctx, b, paths)` is how callers delete many objects. A backend that also implements the optional `BatchDeleter` interface gets every path in one `DeleteMany` call, and any other backend gets one `Delete` per path, so `Backend` itself is unchanged. An absent object is not an error, which lets an interrupted prune run again. The `s3` driver implements `DeleteMany` with `DeleteObjects`, up to 1,000 keys per request, the S3 API's limit.
 
 ### POSIX driver (Invariant #6 — fsync ordering)
 
@@ -201,6 +202,8 @@ YAML knob `storages:` (list, plural) is the modern form; legacy singular `storag
 2. **`archive_command` chmod-after-cp.** The container's postgres user writes WAL into the bind-mounted host dir, but the resulting files are mode `0o600` owned by some host UID. The host-side pgsafe (different UID) then can't read them for SHA-256 hashing. The fixture's `archive_command` is `test ! -f .../%f && cp %p .../%f && chmod 0644 .../%f`.
 
 `summarize_wal=on` is added to the container CMD only for PG 17+ (older versions error on the unknown GUC).
+
+`StartPGFromWALFile` starts the cluster in a given WAL file, such as one above `1/00000000`, without generating gigabytes of WAL. It mounts a second, non-executable init script, which the image's entrypoint sources rather than runs, so the script can call the entrypoint's `docker_temp_server_stop`, run `pg_resetwal -l`, and call `docker_temp_server_start` again. The temporary server then logs "ready to accept connections" twice, so the fixture waits for the third occurrence.
 
 ### Page checksums
 
@@ -379,7 +382,7 @@ The cloud-sentinel-with-heartbeat design was explicitly considered and rejected:
 
 `internal/retention.Evaluate` is a pure function: given `[]BackupRecord` and `Policy`, returns `(ExpirableBackupIDs, OldestNeededLSN)`. Chain semantics: a full backup and all its descendant incrementals form an atomic unit — the full survives until every incremental in its chain is also expirable.
 
-WAL pruning uses lexicographic comparison: 24-hex-char segment names sort chronologically within a timeline. `OldestNeededLSN` is converted to the corresponding segment name at the PG default 16 MiB segment size; any segment whose name is lex-less than that cutoff is pruned.
+Archived WAL objects are named `<file>-<sha256>` (see `internal/wal/archive`), where `<file>` is the name PostgreSQL passed to `archive_command`. WAL pruning reads the segment an object belongs to from the first 24 characters of its name, so segments, `.partial` and `.backup` files, and the `.tmp` object an interrupted `archive-push` leaves behind are all pruned with their segment. Timeline `.history` files do not start with a segment name and are kept. `OldestNeededLSN` is converted to the name of the segment that holds it at the PG default 16 MiB segment size (`backup.WALSegmentName`, PostgreSQL's `XLogFileName`). Characters 9 to 24 of a segment name are the log number and the segment within that log as two 8-digit hex fields, so they sort lexicographically, and every object whose characters 9 to 24 are lower than those of the cutoff name is deleted through `storage.DeleteAll`.
 
 ---
 

@@ -58,10 +58,20 @@ type PG struct {
 // test ends (t.Cleanup). version must be one of SupportedVersions.
 func StartPG(t *testing.T, version int) *PG {
 	t.Helper()
+	return StartPGFromWALFile(t, version, "")
+}
+
+// StartPGFromWALFile is StartPG with the new cluster moved to walFile (a
+// 24-character WAL file name) by pg_resetwal -l before it first accepts
+// connections. Tests use it to run at WAL positions, such as above
+// 1/00000000, that a fresh cluster would need gigabytes of WAL to reach.
+// An empty walFile leaves the cluster where initdb started it.
+func StartPGFromWALFile(t *testing.T, version int, walFile string) *PG {
+	t.Helper()
 	if !isSupportedVersion(version) {
 		t.Fatalf("StartPG: unsupported version %d (want one of %v)", version, SupportedVersions)
 	}
-	pg, c, err := createContainer(context.Background(), version, t.TempDir())
+	pg, c, err := createContainer(context.Background(), version, t.TempDir(), walFile)
 	if err != nil {
 		t.Fatalf("StartPG (PG %d): %v", version, err)
 	}
@@ -78,8 +88,8 @@ func StartPG(t *testing.T, version int) *PG {
 //
 // hostDir is the temp directory the host-side WAL-archive bind-mount and
 // HBA-init script live in; callers pass t.TempDir() (unpooled) or a
-// package-managed directory (pooled).
-func createContainer(ctx context.Context, version int, hostDir string) (*PG, *postgres.PostgresContainer, error) {
+// package-managed directory (pooled). walFile is StartPGFromWALFile's.
+func createContainer(ctx context.Context, version int, hostDir, walFile string) (*PG, *postgres.PostgresContainer, error) {
 	walArchive := filepath.Join(hostDir, "wal-archive")
 	if err := os.MkdirAll(walArchive, 0o777); err != nil { //nolint:gosec // container postgres user writes here
 		return nil, nil, fmt.Errorf("mkdir wal-archive: %w", err)
@@ -101,6 +111,25 @@ func createContainer(ctx context.Context, version int, hostDir string) (*PG, *po
 		"echo 'host all all all trust' >> \"$PGDATA/pg_hba.conf\"\n"
 	if err := os.WriteFile(hbaScript, []byte(hbaScriptContent), 0o755); err != nil { //nolint:gosec
 		return nil, nil, fmt.Errorf("write hba script: %w", err)
+	}
+	binds := []string{
+		walArchive + ":/var/lib/pgsafe-wal:rw",
+		hbaScript + ":/docker-entrypoint-initdb.d/00-pgsafe-replication-hba.sh:ro",
+	}
+	readyLogs := 2 // the entrypoint's temporary server, then the real one
+	if walFile != "" {
+		// pg_resetwal needs the cluster stopped. The entrypoint sources a
+		// non-executable init script, which can then call its own
+		// temporary-server functions around pg_resetwal.
+		walScript := filepath.Join(hostDir, "01-pgsafe-wal-start.sh")
+		walScriptContent := "docker_temp_server_stop\n" +
+			"pg_resetwal -l " + walFile + " \"$PGDATA\"\n" +
+			"docker_temp_server_start postgres\n"
+		if err := os.WriteFile(walScript, []byte(walScriptContent), 0o644); err != nil { //nolint:gosec // read by the container's postgres user
+			return nil, nil, fmt.Errorf("write wal-start script: %w", err)
+		}
+		binds = append(binds, walScript+":/docker-entrypoint-initdb.d/01-pgsafe-wal-start.sh:ro")
+		readyLogs = 3
 	}
 
 	// summarize_wal is a PG 17+ GUC; setting it on older versions errors with
@@ -124,15 +153,12 @@ func createContainer(ctx context.Context, version int, hostDir string) (*PG, *po
 			"POSTGRES_INITDB_ARGS": "--encoding=UTF8 --locale=C",
 		}),
 		testcontainers.WithHostConfigModifier(func(hc *container.HostConfig) {
-			hc.Binds = append(hc.Binds,
-				walArchive+":/var/lib/pgsafe-wal:rw",
-				hbaScript+":/docker-entrypoint-initdb.d/00-pgsafe-replication-hba.sh:ro",
-			)
+			hc.Binds = append(hc.Binds, binds...)
 		}),
 		testcontainers.WithCmd(pgArgs...),
 		testcontainers.WithWaitStrategy(
 			wait.ForLog("database system is ready to accept connections").
-				WithOccurrence(2).
+				WithOccurrence(readyLogs).
 				WithStartupTimeout(60*time.Second),
 		),
 	)

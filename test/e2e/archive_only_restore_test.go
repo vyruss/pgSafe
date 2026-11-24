@@ -98,11 +98,18 @@ func TestE2EArchiveOnlyRestore(t *testing.T) {
 
 	// Backup.
 	runPgsafe(t, bin, "backup", "--config", configPath, "--type", "full")
+	restoreThroughArchiveGet(t, pg.WALArchive, walDir, bin, configPath, identityPath)
+}
 
-	// Break the symlink and replace walDir with a real directory containing
-	// the archive layout (wal/<TLI>/<seg>). The restored container's
-	// bind-mount sees real files this way; symlinks pointing at host paths
-	// outside the bind don't resolve inside the container.
+// restoreThroughArchiveGet restores the newest backup and boots it with
+// an empty pg_wal, so PostgreSQL must fetch every segment it replays with
+// `pgsafe archive-get`. bootArchiveOnlyAndAmcheck then requires all 400
+// pgsafe_archive rows and a clean pg_amcheck. walDir, the storage's wal/
+// symlink to walArchive, is first replaced by a real directory holding
+// copies of the archived timeline-1 segments, because the restored
+// container cannot follow a symlink to a host path.
+func restoreThroughArchiveGet(t *testing.T, walArchive, walDir, bin, configPath, identityPath string) {
+	t.Helper()
 	if err := os.Remove(walDir); err != nil {
 		t.Fatalf("remove symlink: %v", err)
 	}
@@ -114,7 +121,7 @@ func TestE2EArchiveOnlyRestore(t *testing.T) {
 	// pgtest's archive_command writes WALArchive/<TLI>/<seg>-<sha256-hex>
 	// matching archive.SegmentKey. Files have the form
 	// "<24-hex-segname>-<64-hex-sha>" — 89 chars total. Read from there.
-	srcTLI := filepath.Join(pg.WALArchive, fmt.Sprintf("%08X", tli))
+	srcTLI := filepath.Join(walArchive, fmt.Sprintf("%08X", tli))
 	srcEntries, err := os.ReadDir(srcTLI)
 	if err != nil {
 		t.Fatalf("readdir %s: %v", srcTLI, err)

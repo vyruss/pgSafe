@@ -82,7 +82,7 @@ func StartPGPooled(t *testing.T, version int) *PG {
 		pc.hostDir = hostDir
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
-		pc.pg, pc.c, pc.err = createContainer(ctx, version, hostDir)
+		pc.pg, pc.c, pc.err = createContainer(ctx, version, hostDir, "")
 	})
 	if pc.err != nil {
 		t.Fatalf("StartPGPooled(%d): %v", version, pc.err)
