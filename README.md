@@ -126,6 +126,25 @@ storage:
 
 ## Operating pgSafe
 
+### Create the encryption key
+
+pgSafe encrypts every backup file with [age](https://age-encryption.org) to the public keys in `encryption.recipients` (`--encryption-recipient` without a config file). Taking a backup needs only the public key. `restore` and `verify` need the matching private key, passed as `--identity-file`.
+
+Generate a key pair with `age-keygen` from the age project, and put the `age1...` public key it prints in `encryption.recipients`:
+
+```sh
+age-keygen -o pgsafe-age.key   # writes the private key (mode 0600), prints "Public key: age1..."
+age-keygen -y pgsafe-age.key   # prints the public key again
+```
+
+The identity file is in age's own format: `AGE-SECRET-KEY-1...` lines, with lines starting with `#` ignored. SSH keys are not accepted.
+
+Where to keep the private key:
+
+- Nothing can restore, verify or decrypt a backup without it. Keep at least one copy offline, away from both the database host and the backup storage.
+- Backups never need it, so it does not belong on the database host unless restores run there.
+- `encryption.recipients` takes several keys, and any one matching private key decrypts. A second recipient whose private key stays offline means losing the day-to-day key does not lose the backups.
+
 ### Initialise a server
 
 ```sh
