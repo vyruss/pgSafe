@@ -57,7 +57,10 @@ type Options struct {
 	// NoRestoreCommand. With NoRestoreCommand the target cannot fetch
 	// WAL, so restore stages every archived WAL file into pg_wal. With
 	// any other command restore stages only the backup's own bracket
-	// segments and leaves the rest for PostgreSQL to fetch on demand.
+	// segments and leaves the rest for PostgreSQL to fetch on demand. The
+	// command runs on the target, so `archive-get` in it must name an
+	// identity file that exists there; a restore through a worker passes
+	// it to the worker unchanged.
 	RestoreCommand string
 
 	// PITR target — at most one may be set (CLI enforces the exclusive-or).
@@ -263,9 +266,9 @@ func finishRestore(ctx context.Context, opts Options, backupID string, bracket [
 	var walCount int
 	var err error
 	if restoreCmd == NoRestoreCommand {
-		walCount, err = stageWholeArchive(ctx, opts.Backend, walTarget)
+		walCount, err = stageWholeArchive(ctx, opts.Backend, walTarget, opts.Identities)
 	} else {
-		walCount, err = stageBracket(ctx, opts.Backend, walTarget, bracket)
+		walCount, err = stageBracket(ctx, opts.Backend, walTarget, bracket, opts.Identities)
 	}
 	if err != nil {
 		return 0, err
@@ -306,13 +309,13 @@ func finishRestore(ctx context.Context, opts Options, backupID string, bracket [
 	return walCount, nil
 }
 
-// stageWholeArchive copies every archived WAL file from
-// <storage>/wal/<TLI>/<name>-<sha> into pg_wal/<name>, for a target with
-// no restore_command. PG only knows the bare file name, not pgsafe's
-// source-SHA suffix. Timeline history files are included: PG reads
+// stageWholeArchive writes every archived WAL file from
+// <storage>/wal/<TLI>/<name>-<sha>.<codec> to pg_wal/<name>, decrypted and
+// decompressed, for a target with no restore_command. PG only knows the
+// bare file name, not pgsafe's source-SHA suffix. Timeline history files are included: PG reads
 // <TLI>.history from pg_wal when restore_command cannot supply it, and
 // without it recovery never learns that a later timeline exists.
-func stageWholeArchive(ctx context.Context, b storage.Backend, walTarget string) (int, error) {
+func stageWholeArchive(ctx context.Context, b storage.Backend, walTarget string, identities []age.Identity) (int, error) {
 	walEntries, err := b.List(ctx, "wal")
 	if err != nil {
 		return 0, fmt.Errorf("restore: list wal: %w", err)
@@ -323,11 +326,11 @@ func stageWholeArchive(ctx context.Context, b storage.Backend, walTarget string)
 		if base == w.Path {
 			continue
 		}
-		segName, ok := archive.NameFromBasename(base)
+		info, ok := archive.ParseKey(base)
 		if !ok {
 			continue
 		}
-		if err := copyStorageFile(ctx, b, w.Path, filepath.Join(walTarget, segName)); err != nil {
+		if err := archive.GetKey(ctx, b, w.Path, filepath.Join(walTarget, info.Name), identities); err != nil {
 			return 0, fmt.Errorf("restore: copy wal %s: %w", w.Path, err)
 		}
 		walCount++
@@ -337,13 +340,13 @@ func stageWholeArchive(ctx context.Context, b storage.Backend, walTarget string)
 
 // stageBracket copies only the backup's own WAL segments into pg_wal;
 // restore_command fetches everything after them on demand.
-func stageBracket(ctx context.Context, b storage.Backend, walTarget string, bracket []manifest.WALSegmentRecord) (int, error) {
+func stageBracket(ctx context.Context, b storage.Backend, walTarget string, bracket []manifest.WALSegmentRecord, identities []age.Identity) (int, error) {
 	for _, seg := range bracket {
 		tli, err := archive.TimelineFromSegment(seg.Name)
 		if err != nil {
 			return 0, fmt.Errorf("restore: bracket segment %q: %w", seg.Name, err)
 		}
-		if err := archive.Get(ctx, b, tli, seg.Name, filepath.Join(walTarget, seg.Name)); err != nil {
+		if err := archive.Get(ctx, b, tli, seg.Name, filepath.Join(walTarget, seg.Name), identities); err != nil {
 			return 0, fmt.Errorf("restore: stage bracket segment %s: %w", seg.Name, err)
 		}
 	}

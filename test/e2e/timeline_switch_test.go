@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"filippo.io/age"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/vyruss/pgsafe/internal/pg/pgtest"
@@ -32,10 +31,6 @@ func TestE2ETimelineSwitchRestore(t *testing.T) {
 	bin := pgsafeBinary(t)
 	ctx := context.Background()
 
-	id, err := age.GenerateX25519Identity()
-	if err != nil {
-		t.Fatalf("GenerateX25519Identity: %v", err)
-	}
 	cfgDir := t.TempDir()
 	repoDir := filepath.Join(cfgDir, "storage")
 	if err := os.MkdirAll(repoDir, 0o777); err != nil { //nolint:gosec
@@ -51,14 +46,11 @@ func TestE2ETimelineSwitchRestore(t *testing.T) {
 		t.Fatalf("symlink wal: %v", err)
 	}
 	configPath := filepath.Join(cfgDir, "pgsafe.yaml")
-	configBody := fmt.Sprintf(e2eConfigTemplate, pg.SuperDSN, repoDir, id.Recipient().String())
+	configBody := fmt.Sprintf(e2eConfigTemplate, pg.SuperDSN, repoDir, pg.AgeRecipient)
 	if err := os.WriteFile(configPath, []byte(configBody), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
-	identityPath := filepath.Join(cfgDir, "identity.txt")
-	if err := os.WriteFile(identityPath, []byte(id.String()+"\n"), 0o600); err != nil {
-		t.Fatalf("write identity: %v", err)
-	}
+	identityPath := pg.AgeIdentityFile
 	runPgsafe(t, bin, "server", "add", "--config", configPath)
 
 	conn, err := pgx.Connect(ctx, pg.SuperDSN)
@@ -87,7 +79,7 @@ func TestE2ETimelineSwitchRestore(t *testing.T) {
 	if err := os.WriteFile(innerCfgPath, []byte(rewriteStoragePath(configBody, "/storage")), 0o644); err != nil { //nolint:gosec
 		t.Fatalf("write inner config: %v", err)
 	}
-	const inContainerRestore = "/pgsafe archive-get --config /pgsafe-config.yaml %f %p"
+	const inContainerRestore = "/pgsafe archive-get --config /pgsafe-config.yaml --identity-file /pgsafe-age.key %f %p"
 
 	// First restore: recovers to the end of timeline 1, promotes to
 	// timeline 2, and archives timeline-2 WAL into the shared storage.
@@ -98,7 +90,7 @@ func TestE2ETimelineSwitchRestore(t *testing.T) {
 		"--identity-file", identityPath,
 		"--restore-command", inContainerRestore,
 	)
-	promoted := startRestoredCluster(t, promotedDir, repoDir, pg.WALArchive, linuxBin, innerCfgPath, "rw",
+	promoted := startRestoredCluster(t, promotedDir, repoDir, pg.WALArchive, linuxBin, innerCfgPath, identityPath, "rw",
 		"-c", "archive_mode=on",
 		"-c", "archive_command=/pgsafe archive-push %p --config /pgsafe-config.yaml")
 	if got := promoted.psql(t, `SELECT count(*) FROM tl_rows`); got != "400" {
@@ -131,7 +123,7 @@ func TestE2ETimelineSwitchRestore(t *testing.T) {
 	if len(staged) == 0 || len(staged) >= len(archivedTL1) {
 		t.Errorf("pg_wal holds %d entries after restore; want only the bracket, fewer than the %d archived timeline-1 files", len(staged), len(archivedTL1))
 	}
-	follower := startRestoredCluster(t, followerDir, repoDir, pg.WALArchive, linuxBin, innerCfgPath, "ro")
+	follower := startRestoredCluster(t, followerDir, repoDir, pg.WALArchive, linuxBin, innerCfgPath, identityPath, "ro")
 	defer follower.stop()
 	if got := follower.psql(t, `SELECT count(*) FROM tl_rows`); got != "600" {
 		t.Errorf("follower has %s rows, want 600 (the last 200 exist only in timeline-2 WAL)", got)
@@ -178,9 +170,9 @@ type restoredCluster struct{ name string }
 
 // startRestoredCluster boots a restored data directory in a postgres:18
 // container with the shared storage, the WAL archive, the cross-compiled
-// pgsafe binary and its config mounted, so restore_command and
-// archive_command can run inside.
-func startRestoredCluster(t *testing.T, dataDir, repoDir, walArchive, linuxBin, innerCfg, storageMode string, pgArgs ...string) *restoredCluster {
+// pgsafe binary, its config and the identity file mounted, so
+// restore_command and archive_command can run inside.
+func startRestoredCluster(t *testing.T, dataDir, repoDir, walArchive, linuxBin, innerCfg, identityFile, storageMode string, pgArgs ...string) *restoredCluster {
 	t.Helper()
 	c := &restoredCluster{name: fmt.Sprintf("pgsafe-tl-%d-%d", os.Getpid(), time.Now().UnixNano())}
 	args := []string{"run", "-d", "--name", c.name,
@@ -191,6 +183,7 @@ func startRestoredCluster(t *testing.T, dataDir, repoDir, walArchive, linuxBin, 
 		"-v", walArchive + ":/storage/wal:" + storageMode,
 		"-v", linuxBin + ":/pgsafe:ro",
 		"-v", innerCfg + ":/pgsafe-config.yaml:ro",
+		"-v", identityFile + ":/pgsafe-age.key:ro",
 		"postgres:18", "postgres", "-D", "/data"}
 	args = append(args, pgArgs...)
 	if out, err := exec.Command("docker", args...).CombinedOutput(); err != nil {

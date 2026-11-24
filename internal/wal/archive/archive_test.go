@@ -1,13 +1,18 @@
 package archive_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"filippo.io/age"
+	"github.com/vyruss/pgsafe/internal/filter"
 	"github.com/vyruss/pgsafe/internal/storage"
 	"github.com/vyruss/pgsafe/internal/storage/posix"
 	"github.com/vyruss/pgsafe/internal/wal/archive"
@@ -47,60 +52,121 @@ func newPOSIXBackend(t *testing.T) *posix.Backend {
 	return b
 }
 
-func TestPushFreshSegment(t *testing.T) {
+// testFilter returns the options archive-push builds from its config, with
+// zstd and a fresh age key, and the identity that decrypts what they produce.
+func testFilter(t *testing.T) (filter.Options, []age.Identity) {
+	t.Helper()
+	id, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatalf("GenerateX25519Identity: %v", err)
+	}
+	return filter.Options{Codec: "zstd", Recipients: []age.Recipient{id.Recipient()}}, []age.Identity{id}
+}
+
+// readStored returns the bytes stored at key.
+func readStored(t *testing.T, b storage.Backend, key string) []byte {
+	t.Helper()
+	rc, err := b.Get(context.Background(), key)
+	if err != nil {
+		t.Fatalf("Get %s: %v", key, err)
+	}
+	defer func() { _ = rc.Close() }()
+	data, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("read %s: %v", key, err)
+	}
+	return data
+}
+
+// TestPushStoresTheSegmentCompressedAndEncrypted: the stored object is an
+// age file far smaller than a compressible source, holds none of its
+// plaintext, and is named after the source's SHA-256 and the codec.
+func TestPushStoresTheSegmentCompressedAndEncrypted(t *testing.T) {
 	t.Parallel()
 	b := newPOSIXBackend(t)
-	body := []byte("hello-wal")
+	opts, _ := testFilter(t)
+	body := bytes.Repeat([]byte("WAL record "), 100000)
 	src := fakeWAL(t, t.TempDir(), seg1, body)
 
-	if err := archive.Push(context.Background(), b, 1, src); err != nil {
+	if err := archive.Push(context.Background(), b, 1, src, opts); err != nil {
 		t.Fatalf("Push: %v", err)
 	}
 
 	key, found, err := archive.FindSegment(context.Background(), b, 1, seg1)
-	if err != nil {
-		t.Fatalf("FindSegment: %v", err)
+	if err != nil || !found {
+		t.Fatalf("FindSegment = %q, %v, %v; want found", key, found, err)
 	}
-	if !found {
-		t.Fatal("FindSegment after Push: not found")
+	if want := archive.SegmentKey(1, seg1, sha256.Sum256(body), "zstd"); key != want {
+		t.Errorf("key = %q, want %q", key, want)
 	}
-	fi, err := b.Stat(context.Background(), key)
-	if err != nil {
-		t.Fatalf("Stat after Push: %v", err)
+	stored := readStored(t, b, key)
+	if !bytes.HasPrefix(stored, []byte("age-encryption.org/v1\n")) {
+		t.Error("stored object does not start with the age header")
 	}
-	if fi.Size != int64(len(body)) {
-		t.Errorf("uploaded size = %d, want %d", fi.Size, len(body))
+	if bytes.Contains(stored, []byte("WAL record")) {
+		t.Error("stored object contains plaintext")
+	}
+	if len(stored) > len(body)/10 {
+		t.Errorf("stored %d bytes for a compressible %d-byte segment", len(stored), len(body))
 	}
 }
 
 func TestPushIdempotentOnByteEqual(t *testing.T) {
 	t.Parallel()
 	b := newPOSIXBackend(t)
+	opts, _ := testFilter(t)
 	src := fakeWAL(t, t.TempDir(), seg1, []byte("idempotent"))
 
-	if err := archive.Push(context.Background(), b, 1, src); err != nil {
+	if err := archive.Push(context.Background(), b, 1, src, opts); err != nil {
 		t.Fatalf("first Push: %v", err)
 	}
 	// Second push of the same bytes is a no-op success.
-	if err := archive.Push(context.Background(), b, 1, src); err != nil {
+	if err := archive.Push(context.Background(), b, 1, src, opts); err != nil {
 		t.Errorf("second Push (byte-equal): want nil, got %v", err)
+	}
+}
+
+// TestPushIdempotentAcrossCodecChange: after the configured codec changes,
+// PostgreSQL retrying a segment that is already archived is a no-op, not
+// a mismatch, because the key's SHA-256 is of the source bytes.
+func TestPushIdempotentAcrossCodecChange(t *testing.T) {
+	t.Parallel()
+	b := newPOSIXBackend(t)
+	zstdOpts, _ := testFilter(t)
+	gzipOpts := zstdOpts
+	gzipOpts.Codec = "gzip"
+	src := fakeWAL(t, t.TempDir(), seg1, []byte("same bytes"))
+
+	if err := archive.Push(context.Background(), b, 1, src, zstdOpts); err != nil {
+		t.Fatalf("Push with zstd: %v", err)
+	}
+	if err := archive.Push(context.Background(), b, 1, src, gzipOpts); err != nil {
+		t.Errorf("Push with gzip after zstd: want nil, got %v", err)
+	}
+	key, found, err := archive.FindSegment(context.Background(), b, 1, seg1)
+	if err != nil || !found {
+		t.Fatalf("FindSegment = %q, %v, %v; want one object", key, found, err)
+	}
+	if want := archive.SegmentKey(1, seg1, sha256.Sum256([]byte("same bytes")), "zstd"); key != want {
+		t.Errorf("key = %q, want the first push's %q", key, want)
 	}
 }
 
 func TestPushRejectsByteUnequalRetry(t *testing.T) {
 	t.Parallel()
 	b := newPOSIXBackend(t)
+	opts, _ := testFilter(t)
 	dir := t.TempDir()
 	src := fakeWAL(t, dir, seg1, []byte("first"))
 
-	if err := archive.Push(context.Background(), b, 1, src); err != nil {
+	if err := archive.Push(context.Background(), b, 1, src, opts); err != nil {
 		t.Fatalf("first Push: %v", err)
 	}
 	// Rewrite the source with different bytes, same name.
 	if err := os.WriteFile(src, []byte("second"), 0o600); err != nil {
 		t.Fatalf("rewrite source: %v", err)
 	}
-	err := archive.Push(context.Background(), b, 1, src)
+	err := archive.Push(context.Background(), b, 1, src, opts)
 	if !errors.Is(err, archive.ErrSegmentMismatch) {
 		t.Errorf("Push of different bytes: want ErrSegmentMismatch, got %v", err)
 	}
@@ -109,14 +175,15 @@ func TestPushRejectsByteUnequalRetry(t *testing.T) {
 func TestGetRoundTrip(t *testing.T) {
 	t.Parallel()
 	b := newPOSIXBackend(t)
+	opts, ids := testFilter(t)
 	body := []byte("the quick brown fox\n")
 	src := fakeWAL(t, t.TempDir(), seg1, body)
-	if err := archive.Push(context.Background(), b, 1, src); err != nil {
+	if err := archive.Push(context.Background(), b, 1, src, opts); err != nil {
 		t.Fatalf("Push: %v", err)
 	}
 
 	dst := filepath.Join(t.TempDir(), "fetched", seg1)
-	if err := archive.Get(context.Background(), b, 1, seg1, dst); err != nil {
+	if err := archive.Get(context.Background(), b, 1, seg1, dst, ids); err != nil {
 		t.Fatalf("Get: %v", err)
 	}
 	got, err := os.ReadFile(dst)
@@ -128,14 +195,66 @@ func TestGetRoundTrip(t *testing.T) {
 	}
 }
 
+func TestGetRejectsAnotherKeysIdentity(t *testing.T) {
+	t.Parallel()
+	b := newPOSIXBackend(t)
+	opts, _ := testFilter(t)
+	_, otherIDs := testFilter(t)
+	if err := archive.Push(context.Background(), b, 1, fakeWAL(t, t.TempDir(), seg1, []byte("secret")), opts); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+	if err := archive.Get(context.Background(), b, 1, seg1, filepath.Join(t.TempDir(), seg1), otherIDs); err == nil {
+		t.Fatal("Get with another key's identity: want error")
+	}
+}
+
+// TestGetRejectsContentThatDoesNotMatchItsName: Get checks the decrypted
+// bytes against the SHA-256 in the key, and leaves no file behind when
+// they differ, so recovery never replays a segment that is not the one
+// PostgreSQL archived under that name.
+func TestGetRejectsContentThatDoesNotMatchItsName(t *testing.T) {
+	t.Parallel()
+	b := newPOSIXBackend(t)
+	opts, ids := testFilter(t)
+	if err := archive.Push(context.Background(), b, 1, fakeWAL(t, t.TempDir(), seg1, []byte("archived")), opts); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+	key, _, err := archive.FindSegment(context.Background(), b, 1, seg1)
+	if err != nil {
+		t.Fatalf("FindSegment: %v", err)
+	}
+	renamed := archive.SegmentKey(1, seg1, sha256.Sum256([]byte("something else")), "zstd")
+	w, err := b.Put(context.Background(), renamed)
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if _, err := w.Write(readStored(t, b, key)); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := b.Delete(context.Background(), key); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	dst := filepath.Join(t.TempDir(), seg1)
+	if err := archive.Get(context.Background(), b, 1, seg1, dst, ids); err == nil {
+		t.Fatal("Get of content that does not match its name: want error")
+	}
+	if _, err := os.Stat(dst); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Stat %s after a failed Get = %v, want not exist", dst, err)
+	}
+}
+
 func TestSegmentKeyAndTimelineParse(t *testing.T) {
 	t.Parallel()
 	var hash [32]byte
 	for i := range hash {
 		hash[i] = byte(i)
 	}
-	got := archive.SegmentKey(1, seg1, hash)
-	want := "wal/00000001/" + seg1 + "-000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+	got := archive.SegmentKey(1, seg1, hash, "zstd")
+	want := "wal/00000001/" + seg1 + "-000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f.zstd"
 	if got != want {
 		t.Errorf("SegmentKey = %q, want %q", got, want)
 	}
@@ -151,31 +270,42 @@ func TestSegmentKeyAndTimelineParse(t *testing.T) {
 	}
 }
 
-// TestNameFromBasename covers every file form PostgreSQL ships
-// through archive_command, since restore stages all of them into pg_wal
-// and recovery needs the .history files to follow a timeline switch.
-func TestNameFromBasename(t *testing.T) {
+// TestParseKey covers every file form PostgreSQL ships through
+// archive_command, since restore stages all of them into pg_wal and
+// recovery needs the .history files to follow a timeline switch.
+func TestParseKey(t *testing.T) {
 	t.Parallel()
 	const sha = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+	var hash [32]byte
+	for i := range hash {
+		hash[i] = byte(i)
+	}
 	cases := []struct {
-		base string
-		want string
-		ok   bool
+		key   string
+		name  string
+		codec string
+		ok    bool
 	}{
-		{seg1 + "-" + sha, seg1, true},
-		{"00000002.history-" + sha, "00000002.history", true},
-		{seg1 + ".partial-" + sha, seg1 + ".partial", true},
-		{seg1 + ".00000028.backup-" + sha, seg1 + ".00000028.backup", true},
-		{seg1, "", false},
-		{seg1 + "-" + sha[:63], "", false},
-		{seg1 + "-" + sha + ".0011223344556677.tmp", "", false},
-		{"nope-" + sha, "", false},
-		{"-" + sha, "", false},
+		{seg1 + "-" + sha + ".zstd", seg1, "zstd", true},
+		{"wal/00000001/" + seg1 + "-" + sha + ".gzip", seg1, "gzip", true},
+		{"00000002.history-" + sha + ".lz4", "00000002.history", "lz4", true},
+		{seg1 + ".partial-" + sha + ".bzip2", seg1 + ".partial", "bzip2", true},
+		{seg1 + ".00000028.backup-" + sha + ".zstd", seg1 + ".00000028.backup", "zstd", true},
+		{seg1 + "-" + sha, "", "", false},
+		{seg1 + "-" + sha + ".rar", "", "", false},
+		{seg1, "", "", false},
+		{seg1 + "-" + sha[:63] + ".zstd", "", "", false},
+		{seg1 + "-" + sha + ".zstd.0011223344556677.tmp", "", "", false},
+		{"nope-" + sha + ".zstd", "", "", false},
+		{"-" + sha + ".zstd", "", "", false},
 	}
 	for _, c := range cases {
-		got, ok := archive.NameFromBasename(c.base)
-		if got != c.want || ok != c.ok {
-			t.Errorf("NameFromBasename(%q) = (%q, %v), want (%q, %v)", c.base, got, ok, c.want, c.ok)
+		got, ok := archive.ParseKey(c.key)
+		if ok != c.ok || got.Name != c.name || got.Codec != c.codec {
+			t.Errorf("ParseKey(%q) = (%+v, %v), want name %q codec %q ok %v", c.key, got, ok, c.name, c.codec, c.ok)
+		}
+		if ok && got.SHA256 != hash {
+			t.Errorf("ParseKey(%q).SHA256 = %x, want %x", c.key, got.SHA256, hash)
 		}
 	}
 }
@@ -254,6 +384,7 @@ func TestPushAllArchiveForms(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			b := newPOSIXBackend(t)
+			opts, ids := testFilter(t)
 			body := []byte("payload-for-" + c.name)
 			src := fakeWAL(t, t.TempDir(), c.name, body)
 
@@ -261,22 +392,15 @@ func TestPushAllArchiveForms(t *testing.T) {
 			if err != nil {
 				t.Fatalf("TimelineFromSegment(%q): %v", c.name, err)
 			}
-			if err := archive.Push(context.Background(), b, tli, src); err != nil {
+			if err := archive.Push(context.Background(), b, tli, src, opts); err != nil {
 				t.Fatalf("Push(%q): %v", c.name, err)
 			}
-			key, found, err := archive.FindSegment(context.Background(), b, tli, c.name)
-			if err != nil {
-				t.Fatalf("FindSegment(%q): %v", c.name, err)
+			dst := filepath.Join(t.TempDir(), c.name)
+			if err := archive.Get(context.Background(), b, tli, c.name, dst, ids); err != nil {
+				t.Fatalf("Get(%q): %v", c.name, err)
 			}
-			if !found {
-				t.Fatalf("FindSegment(%q): not found in storage after Push", c.name)
-			}
-			fi, err := b.Stat(context.Background(), key)
-			if err != nil {
-				t.Fatalf("Stat(%q): %v", key, err)
-			}
-			if fi.Size != int64(len(body)) {
-				t.Errorf("uploaded size = %d, want %d", fi.Size, len(body))
+			if got, err := os.ReadFile(dst); err != nil || !bytes.Equal(got, body) {
+				t.Errorf("Get(%q) = %q, %v; want %q", c.name, got, err, body)
 			}
 		})
 	}
@@ -331,9 +455,10 @@ func (p *prefixOnly) ListPrefix(ctx context.Context, prefix string) ([]storage.F
 func TestFindSegmentListsOnlyTheSegmentPrefix(t *testing.T) {
 	t.Parallel()
 	inner := newPOSIXBackend(t)
+	opts, _ := testFilter(t)
 	dir := t.TempDir()
 	for _, name := range []string{seg1, "000000010000000000000006"} {
-		if err := archive.Push(context.Background(), inner, 1, fakeWAL(t, dir, name, []byte(name))); err != nil {
+		if err := archive.Push(context.Background(), inner, 1, fakeWAL(t, dir, name, []byte(name)), opts); err != nil {
 			t.Fatalf("Push %s: %v", name, err)
 		}
 	}

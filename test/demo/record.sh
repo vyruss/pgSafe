@@ -51,6 +51,9 @@ fi
 
 source /tmp/pgsafe-demo-env.sh
 RECIPIENT=$(grep -E '^age1' /tmp/pgsafe-demo-age.txt)
+# The fixture's archive-push encrypts WAL to its own key; one identity
+# file holding both keys decrypts the backups and the WAL.
+cat "$PGSAFE_DEMO_AGE_IDENTITY_FILE" >> /tmp/pgsafe-demo-age.key
 mkdir -p /tmp/pgsafe-demo-config
 
 # Operator-style ssh_config: one Host entry, all the per-target knobs in

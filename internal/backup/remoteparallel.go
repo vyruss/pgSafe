@@ -198,7 +198,7 @@ func runRemoteParallel(ctx context.Context, opts Options, rpOpts RemoteParallelO
 	if err != nil {
 		return Result{}, fmt.Errorf("backup: %w", err)
 	}
-	walRecords, err := hashWALSegments(ctx, opts.Backend, startInfo.Timeline, segments)
+	walRecords, err := walSegmentRecords(ctx, opts.Backend, startInfo.Timeline, segments, id.WALSegmentSize)
 	if err != nil {
 		return Result{}, fmt.Errorf("backup: hash WAL: %w", err)
 	}

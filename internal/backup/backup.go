@@ -783,7 +783,7 @@ func runSimple(ctx context.Context, opts Options) (Result, error) {
 	// not meaningful. Restore looks at <backup>/pg_wal/ in that case.
 	var walRecords []manifest.WALSegmentRecord
 	if walRecordsNeeded(opts.WALSource) {
-		walRecords, err = hashWALSegments(ctx, opts.Backend, timeline, segments)
+		walRecords, err = walSegmentRecords(ctx, opts.Backend, timeline, segments, id.WALSegmentSize)
 		if err != nil {
 			return Result{}, fmt.Errorf("backup: hash WAL: %w", err)
 		}

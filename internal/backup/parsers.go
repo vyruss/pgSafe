@@ -2,10 +2,8 @@ package backup
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io"
 	"regexp"
 	"strconv"
 
@@ -69,41 +67,28 @@ func switchAndCurrentLSN(ctx context.Context, pool *pgxpool.Pool) (manifest.LSN,
 	return lsn, nil
 }
 
-// hashWALSegments computes SHA-256 of each named segment as stored in
-// the configured storage backend. Used to populate the
-// Storage-Metadata.json sidecar. Backend-agnostic: the caller
-// streams via b.Get so any driver works (POSIX, S3, Azure, GCS, SFTP).
-//
-// Each segment is stored at "wal/<TLI>/<seg>-<srcSha>"; the suffix is
-// the source SHA which we don't know here, so FindSegment is what
-// resolves the actual key.
-func hashWALSegments(ctx context.Context, b storage.Backend, timeline uint32, names []string) ([]manifest.WALSegmentRecord, error) {
+// walSegmentRecords returns the Storage-Metadata.json record of each
+// named bracket segment. The archive stores segments compressed and
+// encrypted, and a backup holds no private key, so the SHA-256 comes from
+// the archived key's name (it is of the segment as PostgreSQL wrote it)
+// and the size is the cluster's segment size: PostgreSQL archives only
+// whole segments. FindSegment resolves the key, whose suffix is unknown
+// here.
+func walSegmentRecords(ctx context.Context, b storage.Backend, timeline uint32, names []string, segSize int64) ([]manifest.WALSegmentRecord, error) {
 	out := make([]manifest.WALSegmentRecord, 0, len(names))
 	for _, n := range names {
 		key, found, err := archive.FindSegment(ctx, b, timeline, n)
 		if err != nil {
-			return nil, fmt.Errorf("hashWALSegments: %w", err)
+			return nil, fmt.Errorf("walSegmentRecords: %w", err)
 		}
 		if !found {
-			return nil, fmt.Errorf("hashWALSegments: %s not found in storage", n)
+			return nil, fmt.Errorf("walSegmentRecords: %s not found in storage", n)
 		}
-		rc, err := b.Get(ctx, key)
-		if err != nil {
-			return nil, fmt.Errorf("hashWALSegments: backend.Get %s: %w", key, err)
+		info, ok := archive.ParseKey(key)
+		if !ok {
+			return nil, fmt.Errorf("walSegmentRecords: %s is not an archived WAL key", key)
 		}
-		h := sha256.New()
-		size, copyErr := io.Copy(h, rc)
-		_ = rc.Close()
-		if copyErr != nil {
-			return nil, fmt.Errorf("hashWALSegments: read %s: %w", key, copyErr)
-		}
-		var sum [32]byte
-		copy(sum[:], h.Sum(nil))
-		out = append(out, manifest.WALSegmentRecord{
-			Name:   n,
-			Size:   size,
-			SHA256: sum,
-		})
+		out = append(out, manifest.WALSegmentRecord{Name: n, Size: segSize, SHA256: info.SHA256})
 	}
 	return out, nil
 }

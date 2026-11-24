@@ -20,6 +20,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"filippo.io/age"
+	"github.com/vyruss/pgsafe/internal/filter"
 	"github.com/vyruss/pgsafe/internal/manifest"
 	"github.com/vyruss/pgsafe/internal/storage"
 	"github.com/vyruss/pgsafe/internal/wal/archive"
@@ -35,12 +37,21 @@ type Builder struct {
 	// nextLSN is the WAL position the next backup starts at (incremented
 	// per-backup so chains have realistic monotonic LSNs).
 	nextLSN uint64
+
+	// walFilter compresses and encrypts what AddWALFile archives, to a
+	// key generated for this Builder.
+	walFilter filter.Options
 }
 
 // New returns a Builder that writes into `b`. The backend must already be
 // Open()-ed.
 func New(ctx context.Context, b storage.Backend, server string) *Builder {
-	return &Builder{ctx: ctx, backend: b, server: server, nextLSN: 0x3000028}
+	id, err := age.GenerateX25519Identity()
+	if err != nil {
+		panic(fmt.Sprintf("backuptest: GenerateX25519Identity: %v", err))
+	}
+	return &Builder{ctx: ctx, backend: b, server: server, nextLSN: 0x3000028,
+		walFilter: filter.Options{Codec: "zstd", Recipients: []age.Recipient{id.Recipient()}}}
 }
 
 // SetNextLSN makes the next backup start at lsn, so a test can place a
@@ -74,8 +85,9 @@ func (b *Builder) AddOrphanedIncremental(at time.Time, fakeParent string) string
 
 // AddWALFile archives one file PostgreSQL hands to archive_command (a
 // segment, or a .partial, .backup or .history file) through
-// archive.Push, so it is stored under the same wal/<TLI>/<name>-<sha256>
-// key `pgsafe archive-push` uses. Returns that key.
+// archive.Push, so it is stored under the same
+// wal/<TLI>/<name>-<sha256>.<codec> key `pgsafe archive-push` uses.
+// Returns that key.
 func (b *Builder) AddWALFile(timeline uint32, name string, body []byte) string {
 	dir, err := os.MkdirTemp("", "backuptest-wal-")
 	if err != nil {
@@ -86,10 +98,10 @@ func (b *Builder) AddWALFile(timeline uint32, name string, body []byte) string {
 	if err := os.WriteFile(src, body, 0o600); err != nil {
 		panic(fmt.Sprintf("backuptest: write %s: %v", src, err))
 	}
-	if err := archive.Push(b.ctx, b.backend, timeline, src); err != nil {
+	if err := archive.Push(b.ctx, b.backend, timeline, src, b.walFilter); err != nil {
 		panic(fmt.Sprintf("backuptest: archive.Push %s: %v", name, err))
 	}
-	return archive.SegmentKey(timeline, name, sha256.Sum256(body))
+	return archive.SegmentKey(timeline, name, sha256.Sum256(body), b.walFilter.Codec)
 }
 
 // write does the actual sidecar+manifest emit for one backup.

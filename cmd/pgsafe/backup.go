@@ -164,15 +164,11 @@ func runBackup(ctx context.Context, cfg *config.Config, out io.Writer, btype bac
 	}
 	defer cleanup()
 
-	recipients, err := parseAgeRecipients(cfg.Encryption.Recipients)
+	filterOpts, err := filterOptions(cfg)
 	if err != nil {
 		return errCfg("%v", err)
 	}
-	chain, err := filter.NewChain(filter.Options{
-		Codec:      cfg.Compression.Codec,
-		Level:      cfg.Compression.Level,
-		Recipients: recipients,
-	})
+	chain, err := filter.NewChain(filterOpts)
 	if err != nil {
 		return errCfg("%v", err)
 	}
@@ -269,6 +265,21 @@ func runBackup(ctx context.Context, cfg *config.Config, out io.Writer, btype bac
 			res.PartialStorages)
 	}
 	return nil
+}
+
+// filterOptions returns the compression and encryption settings of cfg
+// for filter.NewChain: backup files and archived WAL go through the same
+// pipeline.
+func filterOptions(cfg *config.Config) (filter.Options, error) {
+	recipients, err := parseAgeRecipients(cfg.Encryption.Recipients)
+	if err != nil {
+		return filter.Options{}, err
+	}
+	return filter.Options{
+		Codec:      cfg.Compression.Codec,
+		Level:      cfg.Compression.Level,
+		Recipients: recipients,
+	}, nil
 }
 
 // parseAgeRecipients parses a slice of age public-key strings into age.Recipient

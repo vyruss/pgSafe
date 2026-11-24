@@ -307,7 +307,7 @@ func newRestoreCmd() *cobra.Command {
 	cmd.Flags().Int("workers", 4, "parallel restore workers; --workers=1 for single-connection behaviour")
 	cmd.Flags().StringArray("tablespace", nil, "remap a tablespace as OID=PATH (repeatable)")
 	cmd.Flags().Bool("standby", false, "produce a standby (writes standby.signal instead of recovery.signal)")
-	cmd.Flags().String("restore-command", "", "PG restore_command. Default: this binary's archive-get with the same --config (none in config-less mode). Pass /bin/false for a target without pgsafe: the whole WAL archive is staged into pg_wal instead")
+	cmd.Flags().String("restore-command", "", "PG restore_command. Default: this binary's archive-get with the same --config and --identity-file (none in config-less mode). Pass /bin/false for a target without pgsafe: the whole WAL archive is staged into pg_wal instead")
 
 	// PITR target group — at most one may be set; CLI enforces it.
 	cmd.Flags().String("target-time", "", "PITR target: ISO 8601 timestamp")
@@ -349,9 +349,11 @@ func runRestore(ctx context.Context, cmd *cobra.Command, cfg *config.Config, tar
 
 // defaultRestoreCommand builds the restore_command a local restore writes
 // when the operator gives none: this binary's archive-get against the same
-// config. The config path is made absolute because PostgreSQL runs the
-// command from its data directory.
-func defaultRestoreCommand(configPath, server string) (string, error) {
+// config and the restore's own identity file. Both paths are made absolute
+// because PostgreSQL runs the command from its data directory, as the
+// operating-system user that runs PostgreSQL, which must be able to read
+// the identity file.
+func defaultRestoreCommand(configPath, server, identityFile string) (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return "", fmt.Errorf("restore: locate pgsafe binary: %w", err)
@@ -360,7 +362,11 @@ func defaultRestoreCommand(configPath, server string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("restore: --config %q: %w", configPath, err)
 	}
-	rc := exe + " archive-get --config " + abs
+	absKey, err := filepath.Abs(identityFile)
+	if err != nil {
+		return "", fmt.Errorf("restore: --identity-file %q: %w", identityFile, err)
+	}
+	rc := exe + " archive-get --config " + abs + " --identity-file " + absKey
 	if server != "" {
 		rc += " --server " + server
 	}
@@ -390,7 +396,8 @@ func buildRestoreOptions(cmd *cobra.Command, backend storage.Backend, target str
 		opts.RestoreCommand = rc
 	} else if cfgPath, _ := cmd.Flags().GetString("config"); cfgPath != "" {
 		server, _ := cmd.Flags().GetString("server")
-		rc, err := defaultRestoreCommand(cfgPath, server)
+		identityFile, _ := cmd.Flags().GetString("identity-file")
+		rc, err := defaultRestoreCommand(cfgPath, server, identityFile)
 		if err != nil {
 			return restore.Options{}, err
 		}

@@ -98,7 +98,6 @@ say  "./bin/pgsafe --config /tmp/pgsafe-demo-config/pgsafe.yaml restore --target
 sleep 0.5
 
 note "Start PG against the restored cluster on port 55432 and query the seeded table."
-say  "echo \"restore_command = 'cp \$PGSAFE_DEMO_WAL_ARCHIVE/%f %p'\" >> /tmp/pgsafe-demo-restore/postgresql.auto.conf"
 say  "/usr/lib/postgresql/18/bin/pg_ctl -D /tmp/pgsafe-demo-restore -l /tmp/pgsafe-demo-restore.log -o '-p 55432 -c unix_socket_directories=/tmp' -w start"
 say  "psql -h localhost -p 55432 -U postgres -d postgres -c 'SELECT count(*) AS rows FROM demo;'"
 sleep 0.3

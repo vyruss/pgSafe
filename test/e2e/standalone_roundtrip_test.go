@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"filippo.io/age"
 	"github.com/jackc/pgx/v5"
 	"github.com/vyruss/pgsafe/internal/pg/pgtest"
 )
@@ -42,10 +41,6 @@ func TestE2EStandaloneBackupRestore(t *testing.T) {
 	bin := pgsafeBinary(t)
 	ctx := context.Background()
 
-	id, err := age.GenerateX25519Identity()
-	if err != nil {
-		t.Fatalf("GenerateX25519Identity: %v", err)
-	}
 	cfgDir := t.TempDir()
 	storageDir := filepath.Join(cfgDir, "storage")
 	if err := os.MkdirAll(storageDir, 0o755); err != nil { //nolint:gosec
@@ -56,14 +51,11 @@ func TestE2EStandaloneBackupRestore(t *testing.T) {
 	// whole point of standalone is that no archive plumbing is needed.
 
 	configPath := filepath.Join(cfgDir, "pgsafe.yaml")
-	configBody := fmt.Sprintf(e2eConfigTemplate, pg.SuperDSN, storageDir, id.Recipient().String())
+	configBody := fmt.Sprintf(e2eConfigTemplate, pg.SuperDSN, storageDir, pg.AgeRecipient)
 	if err := os.WriteFile(configPath, []byte(configBody), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
-	identityPath := filepath.Join(cfgDir, "identity.txt")
-	if err := os.WriteFile(identityPath, []byte(id.String()+"\n"), 0o600); err != nil {
-		t.Fatalf("write identity: %v", err)
-	}
+	identityPath := pg.AgeIdentityFile
 
 	runPgsafe(t, bin, "server", "add", "--config", configPath)
 

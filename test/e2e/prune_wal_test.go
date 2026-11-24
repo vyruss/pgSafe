@@ -11,7 +11,6 @@ import (
 	"strings"
 	"testing"
 
-	"filippo.io/age"
 	"github.com/jackc/pgx/v5"
 	"github.com/vyruss/pgsafe/internal/pg/pgtest"
 )
@@ -31,10 +30,6 @@ func TestE2EPruneDeletesArchivedWALBeforeTheKeptBackup(t *testing.T) {
 	bin := pgsafeBinary(t)
 	ctx := context.Background()
 
-	id, err := age.GenerateX25519Identity()
-	if err != nil {
-		t.Fatalf("GenerateX25519Identity: %v", err)
-	}
 	cfgDir := t.TempDir()
 	repoDir := filepath.Join(cfgDir, "storage")
 	if err := os.MkdirAll(repoDir, 0o777); err != nil { //nolint:gosec
@@ -48,13 +43,10 @@ func TestE2EPruneDeletesArchivedWALBeforeTheKeptBackup(t *testing.T) {
 		t.Fatalf("symlink wal: %v", err)
 	}
 	configPath := filepath.Join(cfgDir, "pgsafe.yaml")
-	if err := os.WriteFile(configPath, []byte(fmt.Sprintf(e2eConfigTemplate, pg.SuperDSN, repoDir, id.Recipient().String())), 0o600); err != nil {
+	if err := os.WriteFile(configPath, []byte(fmt.Sprintf(e2eConfigTemplate, pg.SuperDSN, repoDir, pg.AgeRecipient)), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
-	identityPath := filepath.Join(cfgDir, "identity.txt")
-	if err := os.WriteFile(identityPath, []byte(id.String()+"\n"), 0o600); err != nil {
-		t.Fatalf("write identity: %v", err)
-	}
+	identityPath := pg.AgeIdentityFile
 	runPgsafe(t, bin, "server", "add", "--config", configPath)
 
 	conn, err := pgx.Connect(ctx, pg.SuperDSN)

@@ -1,8 +1,17 @@
 package backup
 
 import (
+	"context"
+	"crypto/sha256"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"filippo.io/age"
+	"github.com/vyruss/pgsafe/internal/filter"
+	"github.com/vyruss/pgsafe/internal/storage/posix"
+	"github.com/vyruss/pgsafe/internal/wal/archive"
 )
 
 func TestParseBackupLabel(t *testing.T) {
@@ -58,5 +67,46 @@ START TIMELINE: 42
 	}
 	if got := lsn.String(); got != "ABCDEF12/34567890" {
 		t.Errorf("LSN = %s, want ABCDEF12/34567890", got)
+	}
+}
+
+// TestWALSegmentRecordsReadTheArchivedKeys: a backup holds no private key,
+// so each bracket segment's record takes its SHA-256 from the archived
+// key's name, which is of the segment as PostgreSQL wrote it, and its
+// size from the cluster's segment size, not from the encrypted object.
+func TestWALSegmentRecordsReadTheArchivedKeys(t *testing.T) {
+	t.Parallel()
+	b, err := posix.New(posix.Options{Root: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Open(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	id, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const seg = "000000010000000000000005"
+	body := []byte("segment as PostgreSQL wrote it")
+	src := filepath.Join(t.TempDir(), seg)
+	if err := os.WriteFile(src, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts := filter.Options{Codec: "zstd", Recipients: []age.Recipient{id.Recipient()}}
+	if err := archive.Push(context.Background(), b, 1, src, opts); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+
+	const segSize = 16 << 20
+	recs, err := walSegmentRecords(context.Background(), b, 1, []string{seg}, segSize)
+	if err != nil {
+		t.Fatalf("walSegmentRecords: %v", err)
+	}
+	if len(recs) != 1 || recs[0].Name != seg || recs[0].SHA256 != sha256.Sum256(body) || recs[0].Size != segSize {
+		t.Errorf("records = %+v, want %s with the source SHA-256 and size %d", recs, seg, segSize)
+	}
+	if _, err := walSegmentRecords(context.Background(), b, 1, []string{"000000010000000000000006"}, segSize); err == nil {
+		t.Error("walSegmentRecords of an unarchived segment: want error")
 	}
 }

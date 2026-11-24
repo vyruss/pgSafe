@@ -20,7 +20,6 @@ import (
 	"testing"
 	"time"
 
-	"filippo.io/age"
 	"github.com/jackc/pgx/v5"
 	"github.com/vyruss/pgsafe/internal/pg/pgtest"
 )
@@ -49,12 +48,6 @@ func TestE2EHappyPath_BackupRestoreVerify(t *testing.T) {
 	bin := pgsafeBinary(t)
 	ctx := context.Background()
 
-	// age key pair: recipient (public) goes in config; identity (private)
-	// goes in a separate file passed to restore.
-	id, err := age.GenerateX25519Identity()
-	if err != nil {
-		t.Fatalf("GenerateX25519Identity: %v", err)
-	}
 	cfgDir := t.TempDir()
 	repoDir := filepath.Join(cfgDir, "storage")
 	if err := os.MkdirAll(repoDir, 0o755); err != nil { //nolint:gosec
@@ -91,15 +84,12 @@ func TestE2EHappyPath_BackupRestoreVerify(t *testing.T) {
 	}
 
 	configPath := filepath.Join(cfgDir, "pgsafe.yaml")
-	configBody := fmt.Sprintf(e2eConfigTemplate, pg.DSN, repoDir, id.Recipient().String())
+	configBody := fmt.Sprintf(e2eConfigTemplate, pg.DSN, repoDir, pg.AgeRecipient)
 	if err := os.WriteFile(configPath, []byte(configBody), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
-	identityPath := filepath.Join(cfgDir, "identity.txt")
-	if err := os.WriteFile(identityPath, []byte(id.String()+"\n"), 0o600); err != nil {
-		t.Fatalf("write identity: %v", err)
-	}
+	identityPath := pg.AgeIdentityFile
 
 	// Step 1: initialize the server's storage
 	runPgsafe(t, bin, "server", "add", "--config", configPath)

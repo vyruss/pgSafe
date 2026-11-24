@@ -12,7 +12,6 @@ import (
 	"strings"
 	"testing"
 
-	"filippo.io/age"
 	"github.com/jackc/pgx/v5"
 	"github.com/vyruss/pgsafe/internal/pg/pgtest"
 )
@@ -28,10 +27,6 @@ func TestE2EIncrementalChainRoundtrip(t *testing.T) {
 	bin := pgsafeBinary(t)
 	ctx := context.Background()
 
-	id, err := age.GenerateX25519Identity()
-	if err != nil {
-		t.Fatalf("GenerateX25519Identity: %v", err)
-	}
 	cfgDir := t.TempDir()
 	repoDir := filepath.Join(cfgDir, "storage")
 	if err := os.MkdirAll(repoDir, 0o777); err != nil { //nolint:gosec
@@ -46,14 +41,11 @@ func TestE2EIncrementalChainRoundtrip(t *testing.T) {
 	}
 
 	configPath := filepath.Join(cfgDir, "pgsafe.yaml")
-	configBody := fmt.Sprintf(e2eConfigTemplate, pg.SuperDSN, repoDir, id.Recipient().String())
+	configBody := fmt.Sprintf(e2eConfigTemplate, pg.SuperDSN, repoDir, pg.AgeRecipient)
 	if err := os.WriteFile(configPath, []byte(configBody), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
-	identityPath := filepath.Join(cfgDir, "identity.txt")
-	if err := os.WriteFile(identityPath, []byte(id.String()+"\n"), 0o600); err != nil {
-		t.Fatalf("write identity: %v", err)
-	}
+	identityPath := pg.AgeIdentityFile
 
 	runPgsafe(t, bin, "server", "add", "--config", configPath)
 

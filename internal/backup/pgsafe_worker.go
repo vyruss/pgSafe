@@ -780,7 +780,7 @@ func runWorkerBackup(ctx context.Context, opts Options, wOpts WorkerOptions) (Re
 
 	var walRecords []manifest.WALSegmentRecord
 	if walRecordsNeeded(opts.WALSource) {
-		walRecords, err = hashWALSegments(ctx, opts.Backend, startInfo.Timeline, segments)
+		walRecords, err = walSegmentRecords(ctx, opts.Backend, startInfo.Timeline, segments, id.WALSegmentSize)
 		if err != nil {
 			return Result{}, fmt.Errorf("backup: hash WAL: %w", err)
 		}

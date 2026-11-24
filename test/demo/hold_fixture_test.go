@@ -72,6 +72,7 @@ export PGSAFE_DEMO_CONTAINER_STORAGE=%q
 export PGSAFE_DEMO_REMOTE_BIN=%q
 export PGSAFE_DEMO_PG_VERSION=%d
 export PGSAFE_DEMO_WAL_ARCHIVE=%q
+export PGSAFE_DEMO_AGE_IDENTITY_FILE=%q
 `,
 		topo.SuperDSN,
 		topo.DSN,
@@ -86,6 +87,7 @@ export PGSAFE_DEMO_WAL_ARCHIVE=%q
 		remoteBin,
 		topo.Version,
 		topo.WALArchive,
+		topo.AgeIdentityFile,
 	)
 	if err := os.WriteFile(out, []byte(body), 0o600); err != nil {
 		t.Fatalf("write env file: %v", err)

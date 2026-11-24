@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"filippo.io/age"
+	"github.com/vyruss/pgsafe/internal/filter"
 	"github.com/vyruss/pgsafe/internal/manifest"
 	"github.com/vyruss/pgsafe/internal/storage/posix"
 	"github.com/vyruss/pgsafe/internal/wal/archive"
@@ -22,10 +24,11 @@ const (
 )
 
 // seedWALStorage returns a POSIX backend holding a manifest for
-// testBackupID, three archived segments, a history file and one
-// in-flight .tmp key, plus the sidecar record naming seg7 as the
-// backup's only bracket segment.
-func seedWALStorage(t *testing.T) (*posix.Backend, []manifest.WALSegmentRecord) {
+// testBackupID, three segments and a history file archived by
+// archive.Push (each file's body is its name), and one in-flight .tmp
+// key, plus the sidecar record naming seg7 as the backup's only bracket
+// segment and the identity that decrypts the archive.
+func seedWALStorage(t *testing.T) (*posix.Backend, []manifest.WALSegmentRecord, []age.Identity) {
 	t.Helper()
 	root := t.TempDir()
 	b, err := posix.New(posix.Options{Root: root})
@@ -46,11 +49,33 @@ func seedWALStorage(t *testing.T) (*posix.Backend, []manifest.WALSegmentRecord) 
 		}
 	}
 	put(testBackupID+"/backup_manifest", []byte("{}"))
-	for _, name := range []string{seg6, seg7, seg8, history2} {
-		put(archive.SegmentKey(2, name, sha256.Sum256([]byte(name))), []byte(name))
+	id, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
 	}
-	put(archive.SegmentKey(2, seg8, sha256.Sum256([]byte("inflight")))+".0011223344556677.tmp", []byte("inflight"))
-	return b, []manifest.WALSegmentRecord{{Name: seg7, Size: int64(len(seg7)), SHA256: sha256.Sum256([]byte(seg7))}}
+	opts := filter.Options{Codec: "zstd", Recipients: []age.Recipient{id.Recipient()}}
+	src := t.TempDir()
+	for _, name := range []string{seg6, seg7, seg8, history2} {
+		file := filepath.Join(src, name)
+		if err := os.WriteFile(file, []byte(name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := archive.Push(context.Background(), b, 2, file, opts); err != nil {
+			t.Fatalf("Push %s: %v", name, err)
+		}
+	}
+	put(archive.SegmentKey(2, seg8, sha256.Sum256([]byte("inflight")), "zstd")+".0011223344556677.tmp", []byte("inflight"))
+	return b, []manifest.WALSegmentRecord{{Name: seg7, Size: int64(len(seg7)), SHA256: sha256.Sum256([]byte(seg7))}}, []age.Identity{id}
+}
+
+// stagedWAL returns the decrypted pg_wal/<name> the restore staged.
+func stagedWAL(t *testing.T, target, name string) string {
+	t.Helper()
+	body, err := os.ReadFile(filepath.Join(target, "pg_wal", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
 }
 
 func pgWALNames(t *testing.T, target string) []string {
@@ -82,12 +107,12 @@ func autoConf(t *testing.T, target string) string {
 // stay out.
 func TestFinishRestoreWithoutRestoreCommandStagesWholeArchive(t *testing.T) {
 	t.Parallel()
-	b, bracket := seedWALStorage(t)
+	b, bracket, ids := seedWALStorage(t)
 	target := filepath.Join(t.TempDir(), "pgdata")
 	if err := os.MkdirAll(target, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	n, err := finishRestore(context.Background(), Options{Backend: b, Target: target}, testBackupID, bracket)
+	n, err := finishRestore(context.Background(), Options{Backend: b, Target: target, Identities: ids}, testBackupID, bracket)
 	if err != nil {
 		t.Fatalf("finishRestore: %v", err)
 	}
@@ -96,6 +121,11 @@ func TestFinishRestoreWithoutRestoreCommandStagesWholeArchive(t *testing.T) {
 	}
 	if got := strings.Join(pgWALNames(t, target), ","); got != history2+","+seg6+","+seg7+","+seg8 {
 		t.Errorf("pg_wal = %s", got)
+	}
+	for _, name := range []string{history2, seg6, seg7, seg8} {
+		if got := stagedWAL(t, target, name); got != name {
+			t.Errorf("pg_wal/%s = %q, want the archived bytes %q", name, got, name)
+		}
 	}
 	if conf := autoConf(t, target); !strings.Contains(conf, "restore_command = '"+NoRestoreCommand+"'") {
 		t.Errorf("postgresql.auto.conf lacks the no-fetch sentinel: %q", conf)
@@ -108,13 +138,13 @@ func TestFinishRestoreWithoutRestoreCommandStagesWholeArchive(t *testing.T) {
 // the archive where it is.
 func TestFinishRestoreWithRestoreCommandStagesBracketOnly(t *testing.T) {
 	t.Parallel()
-	b, bracket := seedWALStorage(t)
+	b, bracket, ids := seedWALStorage(t)
 	target := filepath.Join(t.TempDir(), "pgdata")
 	if err := os.MkdirAll(target, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	const cmd = "/opt/pgsafe archive-get --config /etc/pgsafe.yaml %f %p"
-	n, err := finishRestore(context.Background(), Options{Backend: b, Target: target, RestoreCommand: cmd}, testBackupID, bracket)
+	const cmd = "/opt/pgsafe archive-get --config /etc/pgsafe.yaml --identity-file /etc/pgsafe-age.key %f %p"
+	n, err := finishRestore(context.Background(), Options{Backend: b, Target: target, RestoreCommand: cmd, Identities: ids}, testBackupID, bracket)
 	if err != nil {
 		t.Fatalf("finishRestore: %v", err)
 	}
@@ -123,6 +153,9 @@ func TestFinishRestoreWithRestoreCommandStagesBracketOnly(t *testing.T) {
 	}
 	if got := strings.Join(pgWALNames(t, target), ","); got != seg7 {
 		t.Errorf("pg_wal = %s, want only %s", got, seg7)
+	}
+	if got := stagedWAL(t, target, seg7); got != seg7 {
+		t.Errorf("pg_wal/%s = %q, want the archived bytes %q", seg7, got, seg7)
 	}
 	if conf := autoConf(t, target); !strings.Contains(conf, "restore_command = '"+cmd+"'") {
 		t.Errorf("postgresql.auto.conf lacks the operator's restore_command: %q", conf)

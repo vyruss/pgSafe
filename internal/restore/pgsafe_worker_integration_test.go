@@ -103,10 +103,19 @@ func TestPGSafeWorkerRestoreEndToEnd(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 
-	id, _ := age.GenerateX25519Identity()
+	// The backup is encrypted to the key the cluster's archive-push
+	// encrypts WAL to, so the one identity file decrypts both.
+	recipient, err := age.ParseX25519Recipient(topo.AgeRecipient)
+	if err != nil {
+		t.Fatalf("ParseX25519Recipient: %v", err)
+	}
+	ids, err := restore.LoadIdentityFile(topo.AgeIdentityFile)
+	if err != nil {
+		t.Fatalf("LoadIdentityFile: %v", err)
+	}
 	chain, err := filter.NewChain(filter.Options{
 		Codec:      "gzip",
-		Recipients: []age.Recipient{id.Recipient()},
+		Recipients: []age.Recipient{recipient},
 	})
 	if err != nil {
 		t.Fatalf("filter.NewChain: %v", err)
@@ -122,7 +131,7 @@ func TestPGSafeWorkerRestoreEndToEnd(t *testing.T) {
 		Server:      "demo",
 		Label:       "pgsafe-hp-restore-test",
 		WALTimeout:  60 * time.Second,
-		Recipients:  []string{id.Recipient().String()},
+		Recipients:  []string{topo.AgeRecipient},
 		Compression: "gzip:0",
 		Now:         time.Now,
 		Worker: backup.WorkerOptions{
@@ -164,7 +173,7 @@ func TestPGSafeWorkerRestoreEndToEnd(t *testing.T) {
 
 	restoreRes, err := restore.Run(ctx, restore.Options{
 		Target:     restoreTarget,
-		Identities: []age.Identity{id},
+		Identities: ids,
 		BackupID:   backupRes.BackupID,
 		Worker: &restore.WorkerOptions{
 			SSHTarget:    topo.SSHTarget(),

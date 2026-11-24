@@ -7,33 +7,29 @@
 //
 // Storage layout for archived WAL:
 //
-//	<storage-root>/wal/<timeline>/<segment>-<sha256-hex>
+//	<storage-root>/wal/<timeline>/<file>-<sha256-hex>.<codec>
 //
-// The SHA-256 suffix encodes the source-side hash of the raw PG WAL
-// bytes (as PG hands them to archive_command via %p). Mirrors
-// pgbackrest's filename-suffix idempotency: identical source bytes
-// always produce the same suffixed filename regardless of what
-// transformation the storage backend (or any future filter chain
-// applied to WAL) does to the bytes-on-disk. Two same-named segments
-// arriving with different source bytes show up as two separate keys
-// (collision detection is loud), and an idempotent retry of the same
-// bytes is a perfect filename hit.
+// <file> is the name PostgreSQL passes to archive_command. The stored
+// bytes go through the same pipeline as every backup file: compressed
+// with <codec>, then age-encrypted to the configured recipients, so
+// reading them back (archive-get, restore) needs an identity. The
+// SHA-256 is of the file as PostgreSQL wrote it. That keeps the key the
+// same for the same source bytes whatever the codec, and lets Get check
+// what it decrypted. Two same-named files with different source bytes
+// end up under two separate keys, and an idempotent retry of the same
+// bytes finds its own key.
 //
 // Invariant #7 — "async WAL push idempotency under concurrent retry":
 //
 //	Push(seg) lists wal/<tli>/<seg>-* via storage.ListPrefix.
-//	  - No match → write to <seg>-<srcHash>. Done.
-//	  - Exact-suffix match (existing == srcHash) → idempotent no-op.
-//	  - Match with a different suffix → ErrSegmentMismatch. Operator
+//	  - No match → write to <seg>-<srcHash>.<codec>. Done.
+//	  - A match with the same source SHA-256 → idempotent no-op, also
+//	    when it was stored with another codec.
+//	  - A match with a different SHA-256 → ErrSegmentMismatch. Operator
 //	    must investigate (real archive corruption: same segment name,
 //	    different source bytes — split brain or PG bug).
-//	  - Multiple matches → ErrSegmentMismatch (would have meant the
-//	    last write was non-deterministic). Loud-fail.
-//
-// This pattern survives changes to compression / encryption / storage
-// driver because the SHA is computed BEFORE any transformation. A
-// pgsafe upgrade that flips the WAL filter chain doesn't break
-// archive idempotency; the suffix stays stable.
+//	  - Multiple matches → ErrSegmentMismatch (the last write would have
+//	    been non-deterministic).
 package archive
 
 import (
@@ -49,6 +45,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	"filippo.io/age"
+	"github.com/vyruss/pgsafe/internal/filter"
+	"github.com/vyruss/pgsafe/internal/filter/compression"
 	"github.com/vyruss/pgsafe/internal/storage"
 )
 
@@ -64,13 +63,11 @@ func SegmentDir(timeline uint32) string {
 	return fmt.Sprintf("wal/%08X", timeline)
 }
 
-// SegmentKey returns the canonical storage-relative key for one WAL
-// segment given its source-side SHA-256 hash. The SHA-suffix encodes
-// the raw PG WAL bytes (post-`%p`, pre any pgsafe transformation), so
-// idempotent re-pushes of the same source land at the same key
-// regardless of how the bytes-on-storage are stored.
-func SegmentKey(timeline uint32, segmentName string, srcHash [32]byte) string {
-	return fmt.Sprintf("%s/%s-%s", SegmentDir(timeline), segmentName, hex.EncodeToString(srcHash[:]))
+// SegmentKey returns the storage-relative key for one archived WAL file:
+// "wal/<TLI>/<name>-<srcHash hex>.<codec>", where srcHash is the SHA-256
+// of the file as PostgreSQL wrote it and codec compressed the stored bytes.
+func SegmentKey(timeline uint32, segmentName string, srcHash [32]byte, codec string) string {
+	return fmt.Sprintf("%s/%s-%s.%s", SegmentDir(timeline), segmentName, hex.EncodeToString(srcHash[:]), codec)
 }
 
 // SegmentKeyPrefix returns the unsuffixed prefix of a segment's storage
@@ -80,20 +77,40 @@ func SegmentKeyPrefix(timeline uint32, segmentName string) string {
 	return fmt.Sprintf("%s/%s-", SegmentDir(timeline), segmentName)
 }
 
-// NameFromBasename strips the "-<sha256-hex>" suffix from a
-// stored WAL basename and returns the file name PG knows: a segment,
-// or a .partial, .backup or .history file. ok is false when the suffix
-// is missing or the remainder is not one of those forms, which keeps
-// in-flight ".<rand>.tmp" keys out of a restore.
-func NameFromBasename(base string) (string, bool) {
-	i := len(base) - (1 + 64)
-	if i < 1 || base[i] != '-' || !isHex(base[i+1:]) {
-		return "", false
+// KeyInfo is what the name of an archived WAL object records.
+type KeyInfo struct {
+	Name   string   // the file name PostgreSQL passed to archive_command
+	SHA256 [32]byte // of the file as PostgreSQL wrote it
+	Codec  string   // compression codec of the stored bytes
+}
+
+// ParseKey reads the KeyInfo from an archived WAL key or its basename,
+// "<name>-<sha256-hex>.<codec>". ok is false when the name is not one of
+// the forms PostgreSQL archives (a segment, or a .partial, .backup or
+// .history file) or the codec is unknown, which keeps in-flight
+// ".<rand>.tmp" keys out of a restore.
+func ParseKey(key string) (KeyInfo, bool) {
+	base := path.Base(key)
+	dot := strings.LastIndexByte(base, '.')
+	if dot < 0 {
+		return KeyInfo{}, false
 	}
-	if !IsArchivableFile(base[:i]) {
-		return "", false
+	codec := base[dot+1:]
+	if _, err := compression.Get(codec); err != nil {
+		return KeyInfo{}, false
 	}
-	return base[:i], true
+	rest := base[:dot]
+	i := len(rest) - (1 + 64)
+	if i < 1 || rest[i] != '-' || !IsArchivableFile(rest[:i]) {
+		return KeyInfo{}, false
+	}
+	sum, err := hex.DecodeString(rest[i+1:])
+	if err != nil {
+		return KeyInfo{}, false
+	}
+	info := KeyInfo{Name: rest[:i], Codec: codec}
+	copy(info.SHA256[:], sum)
+	return info, true
 }
 
 // FindSegment returns the full storage key for the named segment by
@@ -131,21 +148,22 @@ func FindSegment(ctx context.Context, b storage.Backend, timeline uint32, segmen
 	}
 }
 
-// Push uploads one WAL segment file at sourcePath into b. timeline is
-// the PG timeline ID the segment belongs to (decoded from the
-// filename's first 8 hex chars by the caller). Returns nil on success
-// (including the idempotent no-op case where an identical segment
-// already exists at the same source-SHA suffix).
+// Push compresses and encrypts the WAL file at sourcePath with opts (the
+// same codec, level and recipients as backup files) and stores it in b
+// under SegmentKey. timeline is the PG timeline ID the file belongs to
+// (decoded from the filename's first 8 hex chars by the caller). Returns
+// nil on success, including the idempotent no-op where the same source
+// bytes are already stored, whatever codec stored them.
 //
-// The destination key is "wal/<TLI>/<seg>-<srcSha>" where srcSha is
-// the SHA-256 of the raw bytes PG handed us via %p — the same scheme
-// pgbackrest uses (with SHA-1 instead). Same source bytes always
-// land at the same key; an idempotent retry sees the existing key and
-// skips the upload. A re-archive of the same segment name with
-// different bytes (split-brain primary, archive corruption) lands at
-// a DIFFERENT key — both copies are visible and FindSegment surfaces
-// it as ErrSegmentMismatch on the next read.
-func Push(ctx context.Context, b storage.Backend, timeline uint32, sourcePath string) error {
+// The key's SHA-256 is of the bytes PG handed us via %p — the same scheme
+// pgbackrest uses (with SHA-1 instead). A re-archive of the same file name
+// with different bytes (split-brain primary, archive corruption) is
+// refused with ErrSegmentMismatch.
+func Push(ctx context.Context, b storage.Backend, timeline uint32, sourcePath string, opts filter.Options) error {
+	chain, err := filter.NewChain(opts)
+	if err != nil {
+		return fmt.Errorf("wal/archive: %w", err)
+	}
 	segName := filepath.Base(sourcePath)
 
 	// Hash the source first — the source SHA is the suffix of the
@@ -154,7 +172,7 @@ func Push(ctx context.Context, b storage.Backend, timeline uint32, sourcePath st
 	if err != nil {
 		return fmt.Errorf("wal/archive: hash source %s: %w", sourcePath, err)
 	}
-	key := SegmentKey(timeline, segName, srcHash)
+	key := SegmentKey(timeline, segName, srcHash, opts.Codec)
 
 	// Idempotent fast-path: same source SHA already in the storage.
 	if _, statErr := b.Stat(ctx, key); statErr == nil {
@@ -163,17 +181,15 @@ func Push(ctx context.Context, b storage.Backend, timeline uint32, sourcePath st
 		return fmt.Errorf("wal/archive: stat %s: %w", key, statErr)
 	}
 
-	// Concurrent-push race window: another worker may have committed
-	// THE SAME source bytes (same SHA) between our Stat above and now.
-	// FindSegment surfaces that as a hit on our exact `key`; treat
-	// that as idempotent. A hit on a DIFFERENT suffix means the
-	// segment name was already archived with different source bytes
-	// — real archive corruption (split-brain primary, etc.); surface
-	// loudly.
+	// The file may already be stored under another codec, or another
+	// worker may have committed the same source bytes between the Stat
+	// above and now: either is idempotent. A match with a different
+	// source SHA means the file name was already archived with different
+	// bytes — real archive corruption (split-brain primary, etc.).
 	if other, found, err := FindSegment(ctx, b, timeline, segName); err != nil {
 		return err
 	} else if found {
-		if other == key {
+		if info, ok := ParseKey(other); ok && info.SHA256 == srcHash {
 			return nil
 		}
 		return fmt.Errorf("%w: %s already in storage at %s with different source SHA",
@@ -183,15 +199,15 @@ func Push(ctx context.Context, b storage.Backend, timeline uint32, sourcePath st
 	// Fresh upload. Per-call random tmp suffix so concurrent pushers
 	// can't collide on the same `.tmp` key — each one's Put lands in
 	// its own staging file and they race fairly for the Commit. With
-	// the SHA-suffix scheme any race winner is by definition byte-for-
-	// byte identical to the loser's source, so a Commit collision is
-	// also a clean idempotent success.
+	// the SHA-suffix scheme any race winner holds the same source
+	// bytes as the loser, so a Commit collision is also a clean
+	// idempotent success.
 	var rnd [8]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
 		return fmt.Errorf("wal/archive: rand: %w", err)
 	}
 	tmpKey := fmt.Sprintf("%s.%s.tmp", key, hex.EncodeToString(rnd[:]))
-	if err := streamFileTo(ctx, b, sourcePath, tmpKey); err != nil {
+	if err := streamFileTo(ctx, b, chain, sourcePath, tmpKey); err != nil {
 		// Best-effort: drop any partial blob the failed Put may have
 		// finalized on the backend (some cloud SDKs commit on Close
 		// even from a mid-stream error path). No-op for POSIX.
@@ -202,9 +218,9 @@ func Push(ctx context.Context, b storage.Backend, timeline uint32, sourcePath st
 	if commitErr == nil {
 		return nil
 	}
-	// Concurrent pusher already promoted an identical-SHA tmp to the
-	// final key. The bytes ARE the source bytes (same SHA), so this is
-	// idempotent success. Clean up our now-orphan tmp.
+	// Concurrent pusher already promoted the same source bytes to the
+	// final key, so this is idempotent success. Clean up our now-orphan
+	// tmp.
 	if errors.Is(commitErr, os.ErrExist) {
 		_ = b.Delete(ctx, tmpKey)
 		return nil
@@ -217,16 +233,22 @@ func Push(ctx context.Context, b storage.Backend, timeline uint32, sourcePath st
 	return fmt.Errorf("wal/archive: Commit %s → %s: %w", tmpKey, key, commitErr)
 }
 
-// streamFileTo Put-then-Close streams sourcePath into key.
-func streamFileTo(ctx context.Context, b storage.Backend, sourcePath, key string) error {
+// streamFileTo streams sourcePath through chain into key. Closing the
+// chain's writer closes the storage writer, which is the durability point.
+func streamFileTo(ctx context.Context, b storage.Backend, chain *filter.Chain, sourcePath, key string) error {
 	src, err := os.Open(sourcePath) //nolint:gosec // operator-supplied path by design (PG passes %p)
 	if err != nil {
 		return fmt.Errorf("wal/archive: open %s: %w", sourcePath, err)
 	}
 	defer func() { _ = src.Close() }()
-	wc, err := b.Put(ctx, key)
+	sink, err := b.Put(ctx, key)
 	if err != nil {
 		return fmt.Errorf("wal/archive: Put %s: %w", key, err)
+	}
+	wc, _, err := chain.Wrap(sink)
+	if err != nil {
+		_ = sink.Close()
+		return fmt.Errorf("wal/archive: wrap %s: %w", key, err)
 	}
 	if _, err := io.Copy(wc, src); err != nil {
 		_ = wc.Close()
@@ -255,14 +277,10 @@ func hashFile(path string) ([32]byte, error) {
 	return sum, nil
 }
 
-// Get downloads one WAL segment from b into destPath. Used by PG's
-// restore_command via `pgsafe archive-get %f %p`. Stream-copies; we
-// don't fsync because PG fsyncs after replay.
-//
-// The storage stores segments at "wal/<TLI>/<seg>-<sha>"; we don't know
-// the SHA suffix at restore time, so FindSegment lists the keys that
-// start with the segment's name.
-func Get(ctx context.Context, b storage.Backend, timeline uint32, segmentName, destPath string) error {
+// Get writes one archived WAL file to destPath for PG's restore_command
+// (`pgsafe archive-get %f %p`). The key's SHA suffix is unknown at restore
+// time, so FindSegment finds it by the file's name; GetKey does the rest.
+func Get(ctx context.Context, b storage.Backend, timeline uint32, segmentName, destPath string, identities []age.Identity) error {
 	key, found, err := FindSegment(ctx, b, timeline, segmentName)
 	if err != nil {
 		return err
@@ -270,11 +288,30 @@ func Get(ctx context.Context, b storage.Backend, timeline uint32, segmentName, d
 	if !found {
 		return fmt.Errorf("wal/archive: Get %s/%s: %w", SegmentDir(timeline), segmentName, os.ErrNotExist)
 	}
+	return GetKey(ctx, b, key, destPath, identities)
+}
+
+// GetKey writes the WAL file stored at key to destPath, decrypted with
+// identities and decompressed with the codec its name records. It
+// returns an error, and removes destPath, when the result's SHA-256 is
+// not the one in the key, so recovery never replays a file that is not
+// the one PostgreSQL archived under that name. No fsync: PG fsyncs after
+// replay.
+func GetKey(ctx context.Context, b storage.Backend, key, destPath string, identities []age.Identity) error {
+	info, ok := ParseKey(key)
+	if !ok {
+		return fmt.Errorf("wal/archive: %s is not an archived WAL key", key)
+	}
 	rc, err := b.Get(ctx, key)
 	if err != nil {
 		return fmt.Errorf("wal/archive: Get %s: %w", key, err)
 	}
 	defer func() { _ = rc.Close() }()
+	plain, res, err := filter.Unwrap(info.Codec, rc, identities)
+	if err != nil {
+		return fmt.Errorf("wal/archive: %s: %w", key, err)
+	}
+	defer func() { _ = plain.Close() }()
 
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o700); err != nil {
 		return fmt.Errorf("wal/archive: mkdir for %s: %w", destPath, err)
@@ -283,12 +320,16 @@ func Get(ctx context.Context, b storage.Backend, timeline uint32, segmentName, d
 	if err != nil {
 		return fmt.Errorf("wal/archive: create %s: %w", destPath, err)
 	}
-	if _, err := io.Copy(dst, rc); err != nil {
-		_ = dst.Close()
-		return fmt.Errorf("wal/archive: copy %s → %s: %w", key, destPath, err)
+	_, err = io.Copy(dst, plain)
+	if closeErr := dst.Close(); err == nil {
+		err = closeErr
 	}
-	if err := dst.Close(); err != nil {
-		return fmt.Errorf("wal/archive: close %s: %w", destPath, err)
+	if err == nil && res.SHA256 != info.SHA256 {
+		err = fmt.Errorf("content SHA-256 %x does not match the key", res.SHA256)
+	}
+	if err != nil {
+		_ = os.Remove(destPath)
+		return fmt.Errorf("wal/archive: %s → %s: %w", key, destPath, err)
 	}
 	return nil
 }

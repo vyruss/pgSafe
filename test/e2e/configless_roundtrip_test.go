@@ -10,7 +10,6 @@ import (
 	"strings"
 	"testing"
 
-	"filippo.io/age"
 	"github.com/jackc/pgx/v5"
 	"github.com/vyruss/pgsafe/internal/pg/pgtest"
 )
@@ -34,19 +33,12 @@ func TestE2EConfigLessBackupRestore(t *testing.T) {
 	bin := pgsafeBinary(t)
 	ctx := context.Background()
 
-	id, err := age.GenerateX25519Identity()
-	if err != nil {
-		t.Fatalf("GenerateX25519Identity: %v", err)
-	}
 	tmp := t.TempDir()
 	storageDir := filepath.Join(tmp, "storage")
 	if err := os.MkdirAll(storageDir, 0o755); err != nil { //nolint:gosec
 		t.Fatalf("mkdir storage: %v", err)
 	}
-	identityPath := filepath.Join(tmp, "identity.txt")
-	if err := os.WriteFile(identityPath, []byte(id.String()+"\n"), 0o600); err != nil {
-		t.Fatalf("write identity: %v", err)
-	}
+	identityPath := pg.AgeIdentityFile
 
 	// Bare-flag invocation. NB: no --config anywhere.
 	commonFlags := []string{
@@ -55,7 +47,7 @@ func TestE2EConfigLessBackupRestore(t *testing.T) {
 		"--pg-version", "18",
 		"--storage-type", "posix",
 		"--storage-path", storageDir,
-		"--encryption-recipient", id.Recipient().String(),
+		"--encryption-recipient", pg.AgeRecipient,
 	}
 
 	runPgsafe(t, bin, append([]string{"server", "add"}, commonFlags...)...)

@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"filippo.io/age"
 	"github.com/jackc/pgx/v5"
 	"github.com/vyruss/pgsafe/internal/pg/pgtest"
+	"github.com/vyruss/pgsafe/internal/wal/archive"
 )
 
 // TestE2EArchiveOnlyRestore is the load-bearing Cycle-2 gate per
@@ -33,10 +33,6 @@ func TestE2EArchiveOnlyRestore(t *testing.T) {
 	bin := pgsafeBinary(t)
 	ctx := context.Background()
 
-	id, err := age.GenerateX25519Identity()
-	if err != nil {
-		t.Fatalf("GenerateX25519Identity: %v", err)
-	}
 	cfgDir := t.TempDir()
 	repoDir := filepath.Join(cfgDir, "storage")
 	if err := os.MkdirAll(repoDir, 0o777); err != nil { //nolint:gosec
@@ -64,14 +60,11 @@ func TestE2EArchiveOnlyRestore(t *testing.T) {
 	}
 
 	configPath := filepath.Join(cfgDir, "pgsafe.yaml")
-	configBody := fmt.Sprintf(e2eConfigTemplate, pg.SuperDSN, repoDir, id.Recipient().String())
+	configBody := fmt.Sprintf(e2eConfigTemplate, pg.SuperDSN, repoDir, pg.AgeRecipient)
 	if err := os.WriteFile(configPath, []byte(configBody), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
-	identityPath := filepath.Join(cfgDir, "identity.txt")
-	if err := os.WriteFile(identityPath, []byte(id.String()+"\n"), 0o600); err != nil {
-		t.Fatalf("write identity: %v", err)
-	}
+	identityPath := pg.AgeIdentityFile
 
 	runPgsafe(t, bin, "server", "add", "--config", configPath)
 
@@ -118,9 +111,8 @@ func restoreThroughArchiveGet(t *testing.T, walArchive, walDir, bin, configPath,
 	if err := os.MkdirAll(tliDir, 0o777); err != nil { //nolint:gosec
 		t.Fatalf("mkdir tli: %v", err)
 	}
-	// pgtest's archive_command writes WALArchive/<TLI>/<seg>-<sha256-hex>
-	// matching archive.SegmentKey. Files have the form
-	// "<24-hex-segname>-<64-hex-sha>" — 89 chars total. Read from there.
+	// pgtest's archive_command writes WALArchive/<TLI>/<seg>-<sha256>.<codec>
+	// (archive.SegmentKey). Copy the segments from there.
 	srcTLI := filepath.Join(walArchive, fmt.Sprintf("%08X", tli))
 	srcEntries, err := os.ReadDir(srcTLI)
 	if err != nil {
@@ -132,8 +124,7 @@ func restoreThroughArchiveGet(t *testing.T, walArchive, walDir, bin, configPath,
 		if e.IsDir() {
 			continue
 		}
-		// "<24>-<64>" = 89 chars and contains a '-' at index 24.
-		if len(name) != 89 || name[24] != '-' {
+		if info, ok := archive.ParseKey(name); !ok || !archive.IsSegmentName(info.Name) {
 			continue
 		}
 		from := filepath.Join(srcTLI, name)
@@ -174,21 +165,22 @@ func restoreThroughArchiveGet(t *testing.T, walArchive, walDir, bin, configPath,
 	// Rewrite postgresql.auto.conf so restore_command points at the host's
 	// pgsafe binary, with the config file accessible inside the container.
 	autoConf := filepath.Join(restoreDir, "postgresql.auto.conf")
-	body := []byte("restore_command = '/pgsafe archive-get \"%f\" \"%p\" --config /pgsafe-config.yaml'\n")
+	body := []byte("restore_command = '/pgsafe archive-get \"%f\" \"%p\" --config /pgsafe-config.yaml --identity-file /pgsafe-age.key'\n")
 	if err := os.WriteFile(autoConf, body, 0o600); err != nil {
 		t.Fatalf("write postgresql.auto.conf: %v", err)
 	}
 
 	// Boot the restored cluster with the binary + config bind-mounted in.
-	if err := bootArchiveOnlyAndAmcheck(t, restoreDir, bin, configPath); err != nil {
+	if err := bootArchiveOnlyAndAmcheck(t, restoreDir, bin, configPath, identityPath); err != nil {
 		t.Fatalf("archive-only restore failed: %v", err)
 	}
 }
 
 // bootArchiveOnlyAndAmcheck mirrors bootRestoredAndAmcheck but additionally
 // bind-mounts the host's freshly-built pgsafe binary into the container so
-// PG's restore_command can shell out to it for archive-get.
-func bootArchiveOnlyAndAmcheck(t *testing.T, restoreDir, hostBinary, hostConfig string) error {
+// PG's restore_command can shell out to it for archive-get, and the
+// identity file archive-get decrypts the WAL with.
+func bootArchiveOnlyAndAmcheck(t *testing.T, restoreDir, hostBinary, hostConfig, identityFile string) error {
 	t.Helper()
 	if _, err := exec.LookPath("docker"); err != nil {
 		t.Skip("docker not on PATH")
@@ -250,6 +242,7 @@ func bootArchiveOnlyAndAmcheck(t *testing.T, restoreDir, hostBinary, hostConfig 
 		"-v", hostStorage+":/storage:ro",
 		"-v", linuxBin+":/pgsafe:ro",
 		"-v", innerCfgPath+":/pgsafe-config.yaml:ro",
+		"-v", identityFile+":/pgsafe-age.key:ro",
 		"postgres:18",
 		"postgres", "-D", "/data",
 	)

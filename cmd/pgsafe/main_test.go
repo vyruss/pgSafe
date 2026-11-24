@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"filippo.io/age"
 	"github.com/spf13/cobra"
 	"github.com/vyruss/pgsafe/internal/config"
 	"github.com/vyruss/pgsafe/internal/lock"
@@ -277,29 +278,92 @@ func TestBackupBadType(t *testing.T) {
 }
 
 // TestDefaultRestoreCommand: the default restore_command runs this very
-// binary's archive-get against the same config, with the config path
-// made absolute because PostgreSQL runs the command from its data
-// directory.
+// binary's archive-get against the same config and the restore's own
+// identity file, with both paths made absolute because PostgreSQL runs
+// the command from its data directory.
 func TestDefaultRestoreCommand(t *testing.T) {
 	t.Parallel()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := defaultRestoreCommand("pgsafe.yaml", "")
+	got, err := defaultRestoreCommand("pgsafe.yaml", "", "age.key")
 	if err != nil {
 		t.Fatalf("defaultRestoreCommand: %v", err)
 	}
 	abs, _ := filepath.Abs("pgsafe.yaml")
-	if want := exe + " archive-get --config " + abs + " %f %p"; got != want {
+	absKey, _ := filepath.Abs("age.key")
+	if want := exe + " archive-get --config " + abs + " --identity-file " + absKey + " %f %p"; got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
-	got, err = defaultRestoreCommand("/etc/pgsafe.yaml", "prod")
+	got, err = defaultRestoreCommand("/etc/pgsafe.yaml", "prod", "/etc/pgsafe-age.key")
 	if err != nil {
 		t.Fatalf("defaultRestoreCommand: %v", err)
 	}
-	if want := exe + " archive-get --config /etc/pgsafe.yaml --server prod %f %p"; got != want {
+	if want := exe + " archive-get --config /etc/pgsafe.yaml --identity-file /etc/pgsafe-age.key --server prod %f %p"; got != want {
 		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// TestArchivePushAndGetRoundTrip: archive-push stores a WAL file
+// compressed and encrypted to the config's recipient, and archive-get
+// with the matching --identity-file writes back the same bytes.
+func TestArchivePushAndGetRoundTrip(t *testing.T) {
+	t.Parallel()
+	id, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := t.TempDir()
+	cfg := writeFixtureConfigWithStorage(t, repo)
+	yaml, err := os.ReadFile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	yaml = bytes.Replace(yaml, []byte("age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"), []byte(id.Recipient().String()), 1)
+	if err := os.WriteFile(cfg, yaml, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keyFile := filepath.Join(t.TempDir(), "age.key")
+	if err := os.WriteFile(keyFile, []byte(id.String()+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const seg = "000000010000000000000005"
+	body := bytes.Repeat([]byte("WAL record "), 1000)
+	src := filepath.Join(t.TempDir(), seg)
+	if err := os.WriteFile(src, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if rc, _, stderr := runRoot(t, "archive-push", "--config", cfg, src); rc != 0 {
+		t.Fatalf("archive-push exit %d: %s", rc, stderr)
+	}
+	stored, err := filepath.Glob(filepath.Join(repo, "wal", "00000001", seg+"-*.zstd"))
+	if err != nil || len(stored) != 1 {
+		t.Fatalf("stored objects = %v, %v; want one %s-<sha256>.zstd", stored, err, seg)
+	}
+	if data, err := os.ReadFile(stored[0]); err != nil || bytes.Contains(data, []byte("WAL record")) {
+		t.Errorf("stored object is unreadable (%v) or holds plaintext", err)
+	}
+
+	dst := filepath.Join(t.TempDir(), "RECOVERYXLOG")
+	if rc, _, stderr := runRoot(t, "archive-get", "--config", cfg, "--identity-file", keyFile, seg, dst); rc != 0 {
+		t.Fatalf("archive-get exit %d: %s", rc, stderr)
+	}
+	if got, err := os.ReadFile(dst); err != nil || !bytes.Equal(got, body) {
+		t.Errorf("archive-get wrote %d bytes (%v), want the %d pushed", len(got), err, len(body))
+	}
+}
+
+func TestArchiveGetRequiresIdentityFile(t *testing.T) {
+	t.Parallel()
+	cfg := writeFixtureConfigWithStorage(t, t.TempDir())
+	rc, _, stderr := runRoot(t, "archive-get", "--config", cfg, "000000010000000000000005", filepath.Join(t.TempDir(), "x"))
+	if rc != 2 {
+		t.Errorf("exit code = %d, want 2 (usage error)", rc)
+	}
+	if !strings.Contains(stderr, "--identity-file") {
+		t.Errorf("stderr should name --identity-file; got %q", stderr)
 	}
 }
 

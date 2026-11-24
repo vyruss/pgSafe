@@ -100,7 +100,7 @@ func TestRunResolvesLatestParent(t *testing.T) {
 		SystemIdentifier: 12345, Timeline: 1, CheckpointLSN: startLSN, WALSegmentSize: segSize,
 	}}
 	walBody := []byte("walbytes")
-	walPath := filepath.Join(root, archive.SegmentKey(1, backup.WALSegmentName(1, stopLSN, segSize), sha256.Sum256(walBody)))
+	walPath := filepath.Join(root, archive.SegmentKey(1, backup.WALSegmentName(1, stopLSN, segSize), sha256.Sum256(walBody), "zstd"))
 	if err := os.MkdirAll(filepath.Dir(walPath), 0o750); err != nil {
 		t.Fatal(err)
 	}

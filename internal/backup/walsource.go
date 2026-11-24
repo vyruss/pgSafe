@@ -72,7 +72,7 @@ type AcquireOptions struct {
 // should be populated for a backup taken with this source.
 //
 //   - archive (or empty): yes — bracket segments live in <storage>/wal/<TLI>/,
-//     hashWALSegments fetches them and records hashes into the sidecar.
+//     walSegmentRecords records them in the sidecar.
 //   - stream / walgrab: no — bracket WAL is inside the backup at
 //     <backup-id>/pg_wal/<seg>, the manifest already records every file
 //     in the backup, and a separate "WAL-shipped-to-archive" view

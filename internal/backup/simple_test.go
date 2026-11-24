@@ -157,12 +157,12 @@ func TestCallerStrictStepOrdering(t *testing.T) {
 	}
 
 	// Pre-populate the segment that WAL-wait expects in the storage at
-	// archive.SegmentKey(timeline, name, srcSha) so the test doesn't
-	// actually wait. Backend-relative path: wal/<TLI>/<seg>-<srcSha>.
+	// archive.SegmentKey(timeline, name, srcSha, codec) so the test doesn't
+	// actually wait. Backend-relative path: wal/<TLI>/<seg>-<srcSha>.zstd.
 	expectedSeg := backup.WALSegmentName(timeline, stopLSN, segSize)
 	walBody := []byte("walbytes")
 	walHash := sha256.Sum256(walBody)
-	walPath := filepath.Join(root, archive.SegmentKey(timeline, expectedSeg, walHash))
+	walPath := filepath.Join(root, archive.SegmentKey(timeline, expectedSeg, walHash, "zstd"))
 	if err := os.MkdirAll(filepath.Dir(walPath), 0o750); err != nil {
 		t.Fatalf("seed WAL mkdir: %v", err)
 	}
@@ -296,11 +296,11 @@ func TestMultiStorageBackup(t *testing.T) {
 			t.Fatalf("Open(%s): %v", root, err)
 		}
 		// Seed WAL segment at archive.SegmentKey location so WAL-wait
-		// + hashWALSegments find it.
+		// + walSegmentRecords find it.
 		seg := backup.WALSegmentName(timeline, stopLSN, segSize)
 		body := []byte("wal")
 		walHash := sha256.Sum256(body)
-		walPath := filepath.Join(root, archive.SegmentKey(timeline, seg, walHash))
+		walPath := filepath.Join(root, archive.SegmentKey(timeline, seg, walHash, "zstd"))
 		if err := os.MkdirAll(filepath.Dir(walPath), 0o750); err != nil {
 			t.Fatalf("seed WAL mkdir: %v", err)
 		}
@@ -492,7 +492,7 @@ func TestRunResumeSkipsValidatedReuploads(t *testing.T) {
 	expectedSeg := backup.WALSegmentName(timeline, stopLSN, segSize)
 	walBody := []byte("walbytes")
 	walHash := sha256.Sum256(walBody)
-	walPath := filepath.Join(root, archive.SegmentKey(timeline, expectedSeg, walHash))
+	walPath := filepath.Join(root, archive.SegmentKey(timeline, expectedSeg, walHash, "zstd"))
 	if err := os.MkdirAll(filepath.Dir(walPath), 0o750); err != nil {
 		t.Fatalf("seed WAL mkdir: %v", err)
 	}
@@ -626,7 +626,7 @@ func TestRunResumesBackupID(t *testing.T) {
 	expectedSeg := backup.WALSegmentName(timeline, stopLSN, segSize)
 	walBody := []byte("walbytes")
 	walHash := sha256.Sum256(walBody)
-	walPath := filepath.Join(root, archive.SegmentKey(timeline, expectedSeg, walHash))
+	walPath := filepath.Join(root, archive.SegmentKey(timeline, expectedSeg, walHash, "zstd"))
 	if err := os.MkdirAll(filepath.Dir(walPath), 0o750); err != nil {
 		t.Fatalf("mkdir wal: %v", err)
 	}

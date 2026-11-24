@@ -108,7 +108,7 @@ Module-by-module surfaces (details live in each package's doc comments):
 - **`internal/restore`** — minimal restore engine + chain-combine (`pg_combinebackup`) + PITR target emission.
 - **`internal/transport`** — `ssh` (subprocess wrapper around `/usr/bin/ssh`), `rpc` (`net/rpc/jsonrpc` over stdio), `creds` (Tenet-3 scoped-credential mint + open), `local` (same-host `exec.Cmd` worker), `sftptunnel` (caller-proxied SFTP via `ssh -R`).
 - **`internal/worker`** — production `rpc.WorkerService` implementation (the PG-host worker process).
-- **`internal/wal/archive`** — `Push` / `Get` for `pgsafe archive-push` / `archive-get`.
+- **`internal/wal/archive`** — `Push` / `Get` / `GetKey` for `pgsafe archive-push` / `archive-get` and restore, and `ParseKey` for the `<file>-<sha256>.<codec>` object names.
 - **`internal/lock`** — `flock(2)`-based per-server lock with `Shared` / `Exclusive` modes (Invariant #4).
 - **`internal/retention`** — pure-function `Evaluate(records, policy) → expirable + oldest-needed-LSN`.
 - **`internal/check`**, **`internal/info`**, **`internal/verify`** — diagnostic and listing operations.
@@ -124,6 +124,8 @@ Module-by-module surfaces (details live in each package's doc comments):
 Close order: capture plaintext digest → `comp.Close()` → `enc.Close()` → `sink.Close()`. A failure short-circuits but still closes downstream stages; the first error wins.
 
 The reverse path (`Unwrap`) takes ciphertext + identities (not recipients) and yields a `ReadCloser` of reconstructed plaintext. Restore-only callers don't need to fabricate recipients to use it.
+
+Archived WAL goes through the same chain (D-022): `archive.Push` wraps each file with the config's codec, level and recipients, and `archive.GetKey` unwraps it with the identities and compares the plaintext SHA-256 with the one in the object's name before the file is used.
 
 ---
 
@@ -200,7 +202,7 @@ YAML knob `storages:` (list, plural) is the modern form; legacy singular `storag
 `internal/pg/pgtest` spins up `postgres:<version>` for every supported PG version (13–18). Two operational quirks worth noting for anyone debugging it:
 
 1. **WAL archive directory mode.** The container's postgres user is UID 999. The host-mounted WAL archive dir needs mode `0o777` (or POSIX ACLs) so the container user can write to it; if the host dir doesn't exist when `docker run -v` mounts it, docker auto-creates it as root with default mode, the container's `archive_command` silently fails on permission errors, and `pg_backup_stop` hangs forever waiting for the segment. Symptom: a 240s timeout with no obvious error. The fixture creates the directory and `chmod 0o777` before the container starts.
-2. **`archive_command` chmod-after-cp.** The container's postgres user writes WAL into the bind-mounted host dir, but the resulting files are mode `0o600` owned by some host UID. The host-side pgsafe (different UID) then can't read them for SHA-256 hashing. The fixture's `archive_command` is `test ! -f .../%f && cp %p .../%f && chmod 0644 .../%f`.
+2. **`archive_command` is the real `pgsafe archive-push`.** `pgtest.NewArchivePush` (also used by `internal/transport/sshtest`) cross-compiles pgsafe for the container's platform into the container's host directory, generates an age key there, and writes a config whose POSIX storage has the WAL archive mount as its `wal/`. Tests that restore through the archive use `PG.AgeIdentityFile`, and encrypt their backups to `PG.AgeRecipient` so one identity file decrypts both. archive-push runs as the container's postgres user and creates `0o600` files, which the host-side tests (another UID) must read, decrypt and prune, so the `archive_command` runs `chmod -R a+rwX` on `wal/` after each push.
 
 `summarize_wal=on` is added to the container CMD only for PG 17+ (older versions error on the unknown GUC).
 
@@ -383,7 +385,7 @@ The cloud-sentinel-with-heartbeat design was explicitly considered and rejected:
 
 `internal/retention.Evaluate` is a pure function: given `[]BackupRecord` and `Policy`, returns `(ExpirableBackupIDs, OldestNeededLSN)`. Chain semantics: a full backup and all its descendant incrementals form an atomic unit — the full survives until every incremental in its chain is also expirable.
 
-Archived WAL objects are named `<file>-<sha256>` (see `internal/wal/archive`), where `<file>` is the name PostgreSQL passed to `archive_command`. WAL pruning reads the segment an object belongs to from the first 24 characters of its name, so segments, `.partial` and `.backup` files, and the `.tmp` object an interrupted `archive-push` leaves behind are all pruned with their segment. Timeline `.history` files do not start with a segment name and are kept. `OldestNeededLSN` is converted to the name of the segment that holds it at the PG default 16 MiB segment size (`backup.WALSegmentName`, PostgreSQL's `XLogFileName`). Characters 9 to 24 of a segment name are the log number and the segment within that log as two 8-digit hex fields, so they sort lexicographically, and every object whose characters 9 to 24 are lower than those of the cutoff name is deleted through `storage.DeleteAll`.
+Archived WAL objects are named `<file>-<sha256>.<codec>` (see `internal/wal/archive`), where `<file>` is the name PostgreSQL passed to `archive_command`. WAL pruning reads the segment an object belongs to from the first 24 characters of its name, so segments, `.partial` and `.backup` files, and the `.tmp` object an interrupted `archive-push` leaves behind are all pruned with their segment. Timeline `.history` files do not start with a segment name and are kept. `OldestNeededLSN` is converted to the name of the segment that holds it at the PG default 16 MiB segment size (`backup.WALSegmentName`, PostgreSQL's `XLogFileName`). Characters 9 to 24 of a segment name are the log number and the segment within that log as two 8-digit hex fields, so they sort lexicographically, and every object whose characters 9 to 24 are lower than those of the cutoff name is deleted through `storage.DeleteAll`.
 
 ---
 
@@ -468,7 +470,7 @@ Operators arriving from pgBackRest may want pgsafe to behave like the tool they 
 ### D-009 — WAL archive layout
 
 - **pgBackRest:** `archive/<stanza>/<version>-N/<segment-hi>/<segment>`.
-- **pgSafe:** `<storage-root>/wal/<timeline>/<segment>`.
+- **pgSafe:** `<storage-root>/wal/<timeline>/<file>-<sha256>.<codec>` (D-022).
 - **Reason:** operators tail-monitor `<storage-root>/wal/<current-timeline>/` for archive lag; the layout matches what `pg_basebackup --waldir` produces locally.
 - **Reversal:** rename in `internal/wal/archive`'s `Push` / `Get`; backup-IDs and manifests don't reference WAL paths directly so the change is contained.
 
@@ -558,3 +560,11 @@ See [Resume protocol](#resume-protocol) above for the design. Three deliberate d
 - **Auto-prune folded into discovery.** Stale `.copy`-only directories (older than `backup.resume_grace_period`, default 24h) are reaped during the same walk that picks the resume target. pgBackRest has [`expire`](https://github.com/pgbackrest/pgbackrest/blob/main/src/command/expire/expire.c) for retention but doesn't fold abandoned-resume cleanup the same way.
 
 **Reversal:** set `backup.resume: false` in defaults — discovery becomes a no-op and existing backups behave as pre-resume pgsafe.
+
+### D-022 — archived WAL compressed and encrypted like backup files
+
+- **pgBackRest:** `archive-push` compresses WAL segments with `compress-type` and appends the type's extension to the object name after the SHA-1 suffix, and encrypts with the repository cipher when one is configured.
+- **pgSafe:** `archive-push` sends every archived file (segments and `.partial`, `.backup` and `.history` files) through the backup filter chain with the config's codec and recipients, and names it `<file>-<sha256>.<codec>`. The SHA-256 is of the file as PostgreSQL wrote it, so a retry of the same bytes is a no-op even after the codec changes, and `archive-get` checks what it decrypted against it. The codec is in the name because the config can change between push and get. A backup holds no private key, so its sidecar takes each bracket segment's SHA-256 from the object name instead of reading the segment.
+- **Reason:** WAL holds every change written to the database, so storing it in plaintext would leave the archive readable by anyone with storage credentials while the backups are encrypted.
+- **Consequence:** `archive-get` needs `--identity-file`, readable by the operating-system user that runs PostgreSQL on the restored server for as long as recovery runs. The `restore_command` a local restore writes passes the restore's own `--identity-file`; a restore through a worker passes the caller's `restore_command` to the target unchanged, so it must name a key file on that host.
+- **Reversal:** store the bytes unchanged under the same name scheme; `Get` then copies instead of unwrapping.

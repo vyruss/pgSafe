@@ -40,14 +40,14 @@ pgsafe [--config <path>] [--server <name>] [--log-level <level>] [--log-format <
 - `pgsafe server add` — initialize a server's storage (creates directory tree and writes `Storage-Metadata.json`). Refuses to clobber an existing storage.
 - `pgsafe server list` / `upgrade` / `delete` — server lifecycle.
 - `pgsafe backup --type <full|incr>` — take a base backup. `--type=incr` requires `--parent <backup-id>` (or `--parent latest` for the newest backup in the storage), PG 17+ (uses the WAL summarizer) and simple mode; the remote-parallel and worker modes reject it. Modes are inferred from the config; `--workers N` controls parallelism. Add `--standalone` for self-contained backups that don't require `archive_command`.
-- `pgsafe restore --target <dir>` — restore a backup. Supports parallel file copy (`--workers`), tablespace remap (`--tablespace OID=PATH`, repeatable), PITR (`--target-time` / `--target-xid` / `--target-lsn` / `--target-name`, mutually exclusive, with `--target-action pause|promote|shutdown`), incremental chain combination via `pg_combinebackup`, and standby-signal generation (`--standby`). By default `restore_command` runs the same pgsafe binary's `archive-get` against the same `--config` and only the backup's own WAL segments are pre-staged; pass `--restore-command /bin/false` for a target without pgsafe, which stages the whole WAL archive into `pg_wal` instead.
+- `pgsafe restore --target <dir>` — restore a backup. Supports parallel file copy (`--workers`), tablespace remap (`--tablespace OID=PATH`, repeatable), PITR (`--target-time` / `--target-xid` / `--target-lsn` / `--target-name`, mutually exclusive, with `--target-action pause|promote|shutdown`), incremental chain combination via `pg_combinebackup`, and standby-signal generation (`--standby`). By default `restore_command` runs the same pgsafe binary's `archive-get` against the same `--config` and `--identity-file` and only the backup's own WAL segments are pre-staged; pass `--restore-command /bin/false` for a target without pgsafe, which stages the whole WAL archive into `pg_wal` instead.
 - `pgsafe info [--json]` — list backups in the storage.
 - `pgsafe verify [--backup-id <id>]` — re-hash stored files against the manifest; exit code 5 on mismatch.
 - `pgsafe prune --keep-<rule> N [--dry-run]` — apply retention rules and delete expirable backups + WAL.
 - `pgsafe check [--json]` — operator-diagnosis battery (storage reachable, sidecars decodable, chain integrity, WAL coverage, archive_command, standby coordination).
 - `pgsafe annotate <backup-id> --note "..."` — annotate a backup with operator notes carried in the sidecar.
-- `pgsafe archive-push <segment-path>` — WAL push, intended for PostgreSQL's `archive_command`.
-- `pgsafe archive-get <segment-name> <dest-path>` — WAL fetch, intended for `restore_command`.
+- `pgsafe archive-push <segment-path>` — WAL push, intended for PostgreSQL's `archive_command`. Stores the file compressed with `compression.codec` and encrypted to `encryption.recipients`, like every backup file, under `wal/<TLI>/<file>-<sha256>.<codec>`.
+- `pgsafe archive-get --identity-file <key> <segment-name> <dest-path>` — WAL fetch, intended for `restore_command`. Decrypts and decompresses the file and checks it against the SHA-256 in its name.
 - `pgsafe worker stdio` — JSON-RPC worker over stdin/stdout, used by the same-host/SSH worker mode (not invoked directly by operators).
 
 Exit codes: `0` success, `1` generic failure, `2` usage/config error, `3` PG-side, `4` storage-side, `5` invariant violation, `8` retention violates chain integrity, `130` signal.
@@ -128,7 +128,7 @@ storage:
 
 ### Create the encryption key
 
-pgSafe encrypts every backup file with [age](https://age-encryption.org) to the public keys in `encryption.recipients` (`--encryption-recipient` without a config file). Taking a backup needs only the public key. `restore` and `verify` need the matching private key, passed as `--identity-file`.
+pgSafe encrypts every backup file and every archived WAL file with [age](https://age-encryption.org) to the public keys in `encryption.recipients` (`--encryption-recipient` without a config file). Taking a backup and archiving WAL need only the public key. `restore`, `verify` and `archive-get` need the matching private key, passed as `--identity-file`.
 
 Generate a key pair with `age-keygen` from the age project, and put the `age1...` public key it prints in `encryption.recipients`:
 
@@ -142,7 +142,8 @@ The identity file is in age's own format: `AGE-SECRET-KEY-1...` lines, with line
 Where to keep the private key:
 
 - Nothing can restore, verify or decrypt a backup without it. Keep at least one copy offline, away from both the database host and the backup storage.
-- Backups never need it, so it does not belong on the database host unless restores run there.
+- Backups and `archive-push` never need it, so it does not belong on the database host unless restores run there.
+- `restore_command` runs `archive-get` as the operating-system user that runs PostgreSQL on the restored server, so that user must be able to read the key file there for as long as recovery runs. A standby keeps fetching WAL, so it keeps the key.
 - `encryption.recipients` takes several keys, and any one matching private key decrypts. A second recipient whose private key stays offline means losing the day-to-day key does not lose the backups.
 
 ### Initialise a server

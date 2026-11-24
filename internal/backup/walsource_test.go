@@ -158,7 +158,7 @@ func newWALSourcePosix(t *testing.T) (*posix.Backend, func(timeline uint32, name
 	stage := func(timeline uint32, name string) {
 		body := []byte("x")
 		hash := sha256.Sum256(body)
-		key := archive.SegmentKey(timeline, name, hash)
+		key := archive.SegmentKey(timeline, name, hash, "zstd")
 		full := filepath.Join(dir, key)
 		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
 			t.Fatalf("mkdir: %v", err)

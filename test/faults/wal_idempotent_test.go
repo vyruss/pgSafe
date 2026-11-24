@@ -3,6 +3,7 @@
 package faults_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -10,6 +11,8 @@ import (
 	"sync"
 	"testing"
 
+	"filippo.io/age"
+	"github.com/vyruss/pgsafe/internal/filter"
 	"github.com/vyruss/pgsafe/internal/storage/posix"
 	"github.com/vyruss/pgsafe/internal/wal/archive"
 )
@@ -38,6 +41,7 @@ func TestArchivePushConcurrentByteEqual(t *testing.T) {
 	if err := os.WriteFile(src, body, 0o600); err != nil {
 		t.Fatalf("write src: %v", err)
 	}
+	opts, ids := walFilter(t)
 
 	// Launch N concurrent Pushes; collect their errors.
 	var (
@@ -48,7 +52,7 @@ func TestArchivePushConcurrentByteEqual(t *testing.T) {
 	for i := 0; i < concurrency; i++ {
 		go func(i int) {
 			defer wg.Done()
-			errs[i] = archive.Push(context.Background(), b, 1, src)
+			errs[i] = archive.Push(context.Background(), b, 1, src, opts)
 		}(i)
 	}
 	wg.Wait()
@@ -64,20 +68,31 @@ func TestArchivePushConcurrentByteEqual(t *testing.T) {
 	// they all target the exact same key — race winners and losers
 	// land at the identical filename and idempotent dedup is by
 	// construction.
-	key, found, err := archive.FindSegment(context.Background(), b, 1, seg)
+	_, found, err := archive.FindSegment(context.Background(), b, 1, seg)
 	if err != nil {
 		t.Fatalf("FindSegment after concurrent push: %v", err)
 	}
 	if !found {
 		t.Fatal("FindSegment after concurrent push: not found")
 	}
-	fi, err := b.Stat(context.Background(), key)
+	dst := filepath.Join(t.TempDir(), seg)
+	if err := archive.Get(context.Background(), b, 1, seg, dst, ids); err != nil {
+		t.Fatalf("Get after concurrent push: %v", err)
+	}
+	if got, err := os.ReadFile(dst); err != nil || !bytes.Equal(got, body) {
+		t.Errorf("Get after concurrent push = %q, %v; want %q", got, err, body)
+	}
+}
+
+// walFilter returns the options archive-push builds from its config, for a
+// fresh age key, and the identity that decrypts what they produce.
+func walFilter(t *testing.T) (filter.Options, []age.Identity) {
+	t.Helper()
+	id, err := age.GenerateX25519Identity()
 	if err != nil {
-		t.Fatalf("Stat after concurrent push: %v", err)
+		t.Fatalf("GenerateX25519Identity: %v", err)
 	}
-	if fi.Size != int64(len(body)) {
-		t.Errorf("size = %d, want %d", fi.Size, len(body))
-	}
+	return filter.Options{Codec: "zstd", Recipients: []age.Recipient{id.Recipient()}}, []age.Identity{id}
 }
 
 // TestArchivePushConcurrentByteUnequal asserts the loud-failure case: when
@@ -107,8 +122,9 @@ func TestArchivePushConcurrentByteUnequal(t *testing.T) {
 	}
 
 	// Whichever order they go in, the loser must error.
-	errA := archive.Push(context.Background(), b, 1, srcA)
-	errB := archive.Push(context.Background(), b, 1, srcB)
+	opts, _ := walFilter(t)
+	errA := archive.Push(context.Background(), b, 1, srcA, opts)
+	errB := archive.Push(context.Background(), b, 1, srcB, opts)
 
 	if errA == nil && errB == nil {
 		t.Fatal("both pushes succeeded; want exactly one ErrSegmentMismatch")

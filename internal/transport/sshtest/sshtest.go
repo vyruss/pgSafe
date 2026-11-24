@@ -31,6 +31,7 @@ import (
 	"github.com/moby/moby/api/types/container"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
+	"github.com/vyruss/pgsafe/internal/pg/pgtest"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -43,6 +44,12 @@ type Topology struct {
 	SuperDSN   string // postgres superuser
 	DSN        string // pgsafe replication user
 	WALArchive string // host path the cluster's archive_command writes to
+
+	// AgeRecipient is the public key the cluster's archive-push encrypts
+	// WAL to, and AgeIdentityFile the host path of the identity file that
+	// decrypts it (see pgtest.PG).
+	AgeRecipient    string
+	AgeIdentityFile string
 
 	// SSH-side.
 	SSHHost       string // 127.0.0.1
@@ -163,17 +170,17 @@ func StartPGWithSSH(t *testing.T, version int) *Topology {
 		t.Fatalf("write hba script: %v", err)
 	}
 
-	// PG postgres -c args (mirrors pgtest). archive_command writes into
-	// walArchive/<TLI>/<seg>-<sha256-hex> matching pgsafe's
-	// archive.SegmentKey layout (same shape pgbackrest uses, with
-	// SHA-256 instead of SHA-1). The caller's WAL-wait
-	// FindSegment lists the keys that start with the segment's name.
-	archiveCmd := "f=%f; tli=$(echo $f | cut -c1-8); sha=$(sha256sum %p | cut -d' ' -f1); mkdir -p " + walArchive + "/$tli && chmod 0777 " + walArchive + "/$tli && test ! -f " + walArchive + "/$tli/$f-$sha && cp %p " + walArchive + "/$tli/$f-$sha && chmod 0666 " + walArchive + "/$tli/$f-$sha"
+	// PG postgres -c args (mirrors pgtest). archive_command runs the real
+	// archive-push into the shared storage, whose wal/ is walArchive.
+	ap, err := pgtest.NewArchivePush(tdir, version, containerStorage)
+	if err != nil {
+		t.Fatalf("archive-push setup: %v", err)
+	}
 	pgArgs := []string{
 		"postgres",
 		"-c", "wal_level=replica",
 		"-c", "archive_mode=on",
-		"-c", "archive_command=" + archiveCmd,
+		"-c", "archive_command=" + ap.Command,
 	}
 	if version >= 17 {
 		pgArgs = append(pgArgs, "-c", "summarize_wal=on")
@@ -203,6 +210,7 @@ func StartPGWithSSH(t *testing.T, version int) *Topology {
 				hostStorage+":"+containerStorage+":rw",
 				hbaScript+":/docker-entrypoint-initdb.d/00-pgsafe-replication-hba.sh:ro",
 			)
+			hc.Binds = append(hc.Binds, ap.Binds()...)
 		},
 		Cmd: pgArgs,
 		WaitingFor: wait.ForAll(
@@ -266,15 +274,17 @@ func StartPGWithSSH(t *testing.T, version int) *Topology {
 	}
 
 	return &Topology{
-		Version:       version,
-		SuperDSN:      superDSN,
-		DSN:           backupDSN,
-		WALArchive:    walArchive,
-		SSHHost:       pgHost,
-		SSHPort:       int(sshPort.Num()),
-		SSHUser:       "pgsafe",
-		SSHKeyPath:    privPath,
-		SSHKnownHosts: knownHosts,
+		Version:         version,
+		SuperDSN:        superDSN,
+		DSN:             backupDSN,
+		WALArchive:      walArchive,
+		AgeRecipient:    ap.Recipient,
+		AgeIdentityFile: ap.IdentityFile,
+		SSHHost:         pgHost,
+		SSHPort:         int(sshPort.Num()),
+		SSHUser:         "pgsafe",
+		SSHKeyPath:      privPath,
+		SSHKnownHosts:   knownHosts,
 		// Note: SSHUser changed from "pgsafe" to "postgres" so the worker
 		// has read access to $PGDATA (owned by postgres:postgres in the
 		// container). The shipped binary lands at /var/lib/postgresql/pgsafe.
