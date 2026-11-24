@@ -167,7 +167,7 @@ func StartPGWithSSH(t *testing.T, version int) *Topology {
 	// walArchive/<TLI>/<seg>-<sha256-hex> matching pgsafe's
 	// archive.SegmentKey layout (same shape pgbackrest uses, with
 	// SHA-256 instead of SHA-1). The caller's WAL-wait
-	// FindSegment lists wal/<TLI>/ and matches the prefix.
+	// FindSegment lists the keys that start with the segment's name.
 	archiveCmd := "f=%f; tli=$(echo $f | cut -c1-8); sha=$(sha256sum %p | cut -d' ' -f1); mkdir -p " + walArchive + "/$tli && chmod 0777 " + walArchive + "/$tli && test ! -f " + walArchive + "/$tli/$f-$sha && cp %p " + walArchive + "/$tli/$f-$sha && chmod 0666 " + walArchive + "/$tli/$f-$sha"
 	pgArgs := []string{
 		"postgres",

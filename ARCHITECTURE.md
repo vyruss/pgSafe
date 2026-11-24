@@ -100,7 +100,7 @@ Module-by-module surfaces (details live in each package's doc comments):
 
 - **`internal/config`** — `Config` struct + named sub-structs, strict YAML decode (`KnownFields(true)`), single `Validate()` seam.
 - **`internal/log`** — `*slog.Logger` factory locked to `json` / `text` formats.
-- **`internal/storage`** — `Backend` interface (`Open` / `Put` / `Commit` / `Get` / `Stat` / `List` / `Delete`), the optional `BatchDeleter` interface and `DeleteAll`; concrete drivers `posix`, `s3`, `azure`, `gcs`, `sftp`; fan-out via `multi`.
+- **`internal/storage`** — `Backend` interface (`Open` / `Put` / `Commit` / `Get` / `Stat` / `List` / `Delete`), the optional `BatchDeleter` interface and `DeleteAll`, the optional `PrefixLister` interface and `ListPrefix`; concrete drivers `posix`, `s3`, `azure`, `gcs`, `sftp`; fan-out via `multi`.
 - **`internal/filter`** — streaming hash → compress → encrypt pipeline; `compression` (`Codec` + 4 implementations); `encryption` (age); `hash` (SHA-256); `pagechecksum` (PG FNV-1a heap-page validator).
 - **`internal/manifest`** — PG-native `backup_manifest` `Builder` + `Sidecar` (Storage-Metadata.json) + LSN type + INCREMENTAL.* file format.
 - **`internal/pg`** — `Cluster` seam, `conn` (pgxpool wrapper), `identity` (SQL functions only, no on-disk pg_control), `basebackup` (shells out to `pg_basebackup`), `bracket` (Modern PG 15+, Legacy PG 13/14), `readbinary` (`pg_read_binary_file` chunked reads), `walsummary` (PG 17+ WAL summarizer), `pgtest` (testcontainers fixture).
@@ -136,6 +136,7 @@ The reverse path (`Unwrap`) takes ciphertext + identities (not recipients) and y
 - `Commit(ctx, tmp, final)` is the atomic-rename seam used for the `manifest.tmp → manifest` boundary. Refuses to overwrite an existing `final`. POSIX: `rename(2)` + `fsync(parent dir)`. Object stores: conditional copy + delete.
 - `Get` / `Stat` / `List` / `Delete` are straightforward; `List` excludes the sibling `wal/` directory from the recursive walk so callers iterate it explicitly when needed.
 - `storage.DeleteAll(ctx, b, paths)` is how callers delete many objects. A backend that also implements the optional `BatchDeleter` interface gets every path in one `DeleteMany` call, and any other backend gets one `Delete` per path, so `Backend` itself is unchanged. An absent object is not an error, which lets an interrupted prune run again. The `s3` driver implements `DeleteMany` with `DeleteObjects`, up to 1,000 keys per request, the S3 API's limit.
+- `storage.ListPrefix(ctx, b, prefix)` returns the files whose path starts with any string, not only with a directory. A backend that implements the optional `PrefixLister` interface answers it in one listing of the matching keys; the `s3`, `azure` and `gcs` drivers do, because their native listings take a key prefix. Any other backend lists the directory that holds the prefix and keeps the matches. `archive.FindSegment` uses it with `wal/<TLI>/<segment>-`, so looking up one archived segment on an object store costs one request however many segments the archive holds.
 
 ### POSIX driver (Invariant #6 — fsync ordering)
 

@@ -21,7 +21,7 @@
 //
 // Invariant #7 — "async WAL push idempotency under concurrent retry":
 //
-//	Push(seg) lists wal/<tli>/<seg>-* via Backend.List.
+//	Push(seg) lists wal/<tli>/<seg>-* via storage.ListPrefix.
 //	  - No match → write to <seg>-<srcHash>. Done.
 //	  - Exact-suffix match (existing == srcHash) → idempotent no-op.
 //	  - Match with a different suffix → ErrSegmentMismatch. Operator
@@ -59,9 +59,7 @@ import (
 var ErrSegmentMismatch = errors.New("wal/archive: existing segment differs from source")
 
 // SegmentDir returns the storage-relative directory that holds all
-// suffix-encoded variants of a given segment: "wal/<TLI>/". List this
-// to find the actual stored filename, which is one of
-// "<seg>-<sha256-hex>" entries.
+// suffix-encoded variants of a given segment: "wal/<TLI>/".
 func SegmentDir(timeline uint32) string {
 	return fmt.Sprintf("wal/%08X", timeline)
 }
@@ -99,23 +97,23 @@ func NameFromBasename(base string) (string, bool) {
 }
 
 // FindSegment returns the full storage key for the named segment by
-// listing wal/<TLI>/ and matching the prefix. The boolean is false
+// listing the keys that start with its SegmentKeyPrefix. The boolean is false
 // (with no error) when no segment with that name is in the storage
 // yet. Multiple matches are reported as ErrSegmentMismatch — that
 // would mean the same source segment landed at two different SHA
 // suffixes, which can only be archive corruption or a pgsafe bug.
 func FindSegment(ctx context.Context, b storage.Backend, timeline uint32, segmentName string) (string, bool, error) {
 	prefix := SegmentKeyPrefix(timeline, segmentName)
-	infos, err := b.List(ctx, SegmentDir(timeline))
+	infos, err := storage.ListPrefix(ctx, b, prefix)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", false, nil
 		}
-		return "", false, fmt.Errorf("wal/archive: list %s: %w", SegmentDir(timeline), err)
+		return "", false, fmt.Errorf("wal/archive: list %s: %w", prefix, err)
 	}
 	var matches []string
 	for _, fi := range infos {
-		if strings.HasPrefix(fi.Path, prefix) && !strings.HasSuffix(fi.Path, ".tmp") {
+		if !strings.HasSuffix(fi.Path, ".tmp") {
 			// Exclude in-flight `.<rand>.tmp` keys from the match set
 			// so a concurrent push doesn't masquerade as a finished
 			// segment.
@@ -262,8 +260,8 @@ func hashFile(path string) ([32]byte, error) {
 // don't fsync because PG fsyncs after replay.
 //
 // The storage stores segments at "wal/<TLI>/<seg>-<sha>"; we don't know
-// the SHA suffix at restore time, so FindSegment lists the directory
-// and picks the matching prefix.
+// the SHA suffix at restore time, so FindSegment lists the keys that
+// start with the segment's name.
 func Get(ctx context.Context, b storage.Backend, timeline uint32, segmentName, destPath string) error {
 	key, found, err := FindSegment(ctx, b, timeline, segmentName)
 	if err != nil {

@@ -73,7 +73,7 @@ func ProbeArchive(ctx context.Context, pool *pgxpool.Pool, b storage.Backend, ti
 
 	// Poll the backend for ANY <seg>-<sha> match. The SHA suffix is
 	// what archive-push wrote; we don't know it here, so FindSegment
-	// lists wal/<TLI>/ and picks the entry whose prefix matches.
+	// lists the keys that start with the segment's name.
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		_, found, findErr := archive.FindSegment(ctx, b, tli, segName)

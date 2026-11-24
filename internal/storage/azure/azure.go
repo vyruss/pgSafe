@@ -195,9 +195,18 @@ func (r *Backend) List(ctx context.Context, prefix string) ([]storage.FileInfo, 
 	if listPrefix != "" && !strings.HasSuffix(listPrefix, "/") && prefix != "" {
 		listPrefix += "/"
 	}
+	return r.listKeys(ctx, listPrefix)
+}
 
+// ListPrefix enumerates blobs whose storage-relative path starts with
+// prefix, which need not end at a "/".
+func (r *Backend) ListPrefix(ctx context.Context, prefix string) ([]storage.FileInfo, error) {
+	return r.listKeys(ctx, r.blobName(prefix))
+}
+
+func (r *Backend) listKeys(ctx context.Context, keyPrefix string) ([]storage.FileInfo, error) {
 	pager := r.cc.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{
-		Prefix: &listPrefix,
+		Prefix: &keyPrefix,
 	})
 	var out []storage.FileInfo
 	for pager.More() {

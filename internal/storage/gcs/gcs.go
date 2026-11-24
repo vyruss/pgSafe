@@ -154,8 +154,17 @@ func (r *Backend) List(ctx context.Context, prefix string) ([]pgsafestorage.File
 	if listPrefix != "" && !strings.HasSuffix(listPrefix, "/") && prefix != "" {
 		listPrefix += "/"
 	}
+	return r.listKeys(ctx, listPrefix)
+}
 
-	it := r.client.Bucket(r.bucket).Objects(ctx, &storage.Query{Prefix: listPrefix})
+// ListPrefix enumerates objects whose storage-relative path starts with
+// prefix, which need not end at a "/".
+func (r *Backend) ListPrefix(ctx context.Context, prefix string) ([]pgsafestorage.FileInfo, error) {
+	return r.listKeys(ctx, r.objectName(prefix))
+}
+
+func (r *Backend) listKeys(ctx context.Context, keyPrefix string) ([]pgsafestorage.FileInfo, error) {
+	it := r.client.Bucket(r.bucket).Objects(ctx, &storage.Query{Prefix: keyPrefix})
 	var out []pgsafestorage.FileInfo
 	for {
 		attrs, err := it.Next()

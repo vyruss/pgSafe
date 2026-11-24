@@ -269,11 +269,20 @@ func (r *Backend) List(ctx context.Context, prefix string) ([]storage.FileInfo, 
 	if listPrefix != "" && !strings.HasSuffix(listPrefix, "/") && prefix != "" {
 		listPrefix += "/"
 	}
+	return r.listKeys(ctx, listPrefix)
+}
 
+// ListPrefix enumerates objects whose storage-relative path starts with
+// prefix, which need not end at a "/".
+func (r *Backend) ListPrefix(ctx context.Context, prefix string) ([]storage.FileInfo, error) {
+	return r.listKeys(ctx, r.keyFor(prefix))
+}
+
+func (r *Backend) listKeys(ctx context.Context, keyPrefix string) ([]storage.FileInfo, error) {
 	var out []storage.FileInfo
 	pager := s3.NewListObjectsV2Paginator(r.client, &s3.ListObjectsV2Input{
 		Bucket: aws.String(r.bucket),
-		Prefix: aws.String(listPrefix),
+		Prefix: aws.String(keyPrefix),
 	})
 	for pager.HasMorePages() {
 		page, err := pager.NextPage(ctx)

@@ -156,3 +156,25 @@ func TestGCSCommitRefusesOverwrite(t *testing.T) {
 		t.Errorf("error should wrap os.ErrExist; got %v", err)
 	}
 }
+
+// TestGCSListPrefix: ListPrefix returns only the objects whose path starts
+// with the prefix, which need not end at a "/".
+func TestGCSListPrefix(t *testing.T) {
+	r := newStorage(t)
+	for _, rel := range []string{"wal/00000001/A-1", "wal/00000001/A-2", "wal/00000001/AB-1", "wal/00000001/B-1"} {
+		putBytes(t, r, rel, []byte(rel))
+	}
+	files, err := r.ListPrefix(context.Background(), "wal/00000001/A-")
+	if err != nil {
+		t.Fatalf("ListPrefix: %v", err)
+	}
+	got := make([]string, len(files))
+	for i, fi := range files {
+		got[i] = fi.Path
+	}
+	sort.Strings(got)
+	want := []string{"wal/00000001/A-1", "wal/00000001/A-2"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("ListPrefix = %v, want %v", got, want)
+	}
+}

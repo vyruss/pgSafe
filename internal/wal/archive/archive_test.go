@@ -3,10 +3,12 @@ package archive_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/vyruss/pgsafe/internal/storage"
 	"github.com/vyruss/pgsafe/internal/storage/posix"
 	"github.com/vyruss/pgsafe/internal/wal/archive"
 )
@@ -304,5 +306,43 @@ func TestTimelineFromSegmentAcceptsAllArchiveForms(t *testing.T) {
 		if got != c.wantTLI {
 			t.Errorf("TimelineFromSegment(%q) = %d, want %d", c.name, got, c.wantTLI)
 		}
+	}
+}
+
+// prefixOnly is a storage.PrefixLister over another backend whose List
+// fails, so a caller that lists a whole directory fails the test.
+type prefixOnly struct {
+	storage.Backend
+	prefixes []string
+}
+
+func (p *prefixOnly) List(_ context.Context, prefix string) ([]storage.FileInfo, error) {
+	return nil, fmt.Errorf("List(%q) called, want only ListPrefix", prefix)
+}
+
+func (p *prefixOnly) ListPrefix(ctx context.Context, prefix string) ([]storage.FileInfo, error) {
+	p.prefixes = append(p.prefixes, prefix)
+	return storage.ListPrefix(ctx, p.Backend, prefix)
+}
+
+// TestFindSegmentListsOnlyTheSegmentPrefix: on a backend that can list by
+// key prefix, FindSegment asks only for the segment's own keys, so its
+// cost does not grow with the number of archived segments.
+func TestFindSegmentListsOnlyTheSegmentPrefix(t *testing.T) {
+	t.Parallel()
+	inner := newPOSIXBackend(t)
+	dir := t.TempDir()
+	for _, name := range []string{seg1, "000000010000000000000006"} {
+		if err := archive.Push(context.Background(), inner, 1, fakeWAL(t, dir, name, []byte(name))); err != nil {
+			t.Fatalf("Push %s: %v", name, err)
+		}
+	}
+	b := &prefixOnly{Backend: inner}
+	key, found, err := archive.FindSegment(context.Background(), b, 1, seg1)
+	if err != nil || !found {
+		t.Fatalf("FindSegment = %q, %v, %v; want found", key, found, err)
+	}
+	if want := archive.SegmentKeyPrefix(1, seg1); len(b.prefixes) != 1 || b.prefixes[0] != want {
+		t.Errorf("ListPrefix called with %v, want [%s]", b.prefixes, want)
 	}
 }

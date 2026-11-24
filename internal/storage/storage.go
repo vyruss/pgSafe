@@ -13,6 +13,8 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path"
+	"strings"
 	"time"
 )
 
@@ -77,4 +79,35 @@ func DeleteAll(ctx context.Context, b Backend, relPaths []string) error {
 		}
 	}
 	return nil
+}
+
+// PrefixLister is implemented by backends that can list the objects whose
+// path starts with any string, not only with a directory. Callers use
+// ListPrefix, which uses it when present.
+type PrefixLister interface {
+	// ListPrefix enumerates every object whose storage-relative path
+	// starts with prefix.
+	ListPrefix(ctx context.Context, prefix string) ([]FileInfo, error)
+}
+
+// ListPrefix returns every file whose storage-relative path starts with
+// prefix: from one ListPrefix call when b is a PrefixLister, otherwise by
+// listing the directory that holds prefix and keeping the matches. An
+// object store answers a prefix listing with the matching keys only, so
+// its cost does not grow with the rest of the directory.
+func ListPrefix(ctx context.Context, b Backend, prefix string) ([]FileInfo, error) {
+	if pl, ok := b.(PrefixLister); ok {
+		return pl.ListPrefix(ctx, prefix)
+	}
+	all, err := b.List(ctx, path.Dir(prefix))
+	if err != nil {
+		return nil, err
+	}
+	var out []FileInfo
+	for _, fi := range all {
+		if strings.HasPrefix(fi.Path, prefix) {
+			out = append(out, fi)
+		}
+	}
+	return out, nil
 }
