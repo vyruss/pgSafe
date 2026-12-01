@@ -228,6 +228,36 @@ func TestBackupIncrRequiresSimpleMode(t *testing.T) {
 	}
 }
 
+// TestBackupRefusesWebDAVInWorkerMode: worker mode would have to hand the
+// worker the WebDAV password, which pgSafe does not do, so a worker target
+// with webdav storage is a usage error raised before the lock or any
+// connection.
+func TestBackupRefusesWebDAVInWorkerMode(t *testing.T) {
+	t.Parallel()
+	cfg := filepath.Join(t.TempDir(), "config.yaml")
+	yaml := strings.Replace(validYAML, "  - type: posix\n    path: /var/lib/pgsafe/storage\n",
+		"  - type: webdav\n    webdav: { url: \"https://storagebox.example/pgsafe\", username: u, password: p }\n", 1)
+	if err := os.WriteFile(cfg, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rc, _, stderr := runRoot(t, "backup", "--config", cfg, "--ssh-target", "postgres@db.example")
+	if rc != 2 {
+		t.Errorf("exit code = %d, want 2; stderr=%q", rc, stderr)
+	}
+	if !strings.Contains(stderr, "webdav") {
+		t.Errorf("stderr should name webdav; got %q", stderr)
+	}
+}
+
+func TestStorageLocationOfWebDAVLeavesOutTheCredentials(t *testing.T) {
+	t.Parallel()
+	got := storageLocation(config.StorageConfig{Type: "webdav", WebDAV: &config.WebDAVConfig{
+		URL: "https://storagebox.example/pgsafe", Username: "u", Password: "secret"}})
+	if got != "https://storagebox.example/pgsafe" {
+		t.Errorf("storageLocation = %q, want the URL alone", got)
+	}
+}
+
 // TestBackupLockTimeoutExitCode9 proves the per-server lock (Invariant
 // #4) blocks a concurrent backup and the timeout maps to exit 9. We
 // hold the lock from the test goroutine via the same flock primitive

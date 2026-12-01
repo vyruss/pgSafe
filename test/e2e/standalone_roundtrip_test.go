@@ -116,17 +116,17 @@ func TestE2EStandaloneBackupRestore(t *testing.T) {
 
 	// Boot it; the restored cluster recovers from backup_label using
 	// the inline WAL and exposes the test data.
-	if err := bootStandaloneAndQuery(t, restoreDir); err != nil {
+	if err := bootStandaloneAndQuery(t, restoreDir, "pgsafe_standalone", "50"); err != nil {
 		t.Fatalf("boot+query restored cluster: %v", err)
 	}
 }
 
 // bootStandaloneAndQuery boots the restored cluster in a postgres:18
-// container, waits for it to become ready, and asserts the seed data is
-// intact. Distinct from bootRestoredAndAmcheck: amcheck doesn't tell us
-// whether the WAL replay actually saw the bracket data — we have to
+// container, waits for it to become ready, and asserts that table holds
+// wantRows rows. Distinct from bootRestoredAndAmcheck: amcheck doesn't tell
+// us whether the WAL replay actually saw the bracket data — we have to
 // SELECT to be sure.
-func bootStandaloneAndQuery(t *testing.T, restoreDir string) error {
+func bootStandaloneAndQuery(t *testing.T, restoreDir, table, wantRows string) error {
 	t.Helper()
 	if _, err := exec.LookPath("docker"); err != nil {
 		t.Skip("docker not on PATH")
@@ -162,14 +162,14 @@ func bootStandaloneAndQuery(t *testing.T, restoreDir string) error {
 	}
 	out, err := exec.Command("docker", "exec", containerName,
 		"psql", "-U", "postgres", "-d", "postgres", "-tA", "-c",
-		"SELECT count(*) FROM pgsafe_standalone").CombinedOutput()
+		"SELECT count(*) FROM "+table).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("query: %w\n%s", err, out)
 	}
 	got := strings.TrimSpace(string(out))
-	if got != "50" {
-		return fmt.Errorf("row count = %q, want 50", got)
+	if got != wantRows {
+		return fmt.Errorf("%s row count = %q, want %s", table, got, wantRows)
 	}
-	t.Logf("standalone-restore data intact: 50 rows recovered")
+	t.Logf("restored data intact: %s rows in %s", wantRows, table)
 	return nil
 }

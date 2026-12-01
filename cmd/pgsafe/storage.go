@@ -23,6 +23,7 @@ import (
 	"github.com/vyruss/pgsafe/internal/storage/posix"
 	"github.com/vyruss/pgsafe/internal/storage/s3"
 	pgsafesftp "github.com/vyruss/pgsafe/internal/storage/sftp"
+	"github.com/vyruss/pgsafe/internal/storage/webdav"
 )
 
 func openBackend(ctx context.Context, cfg config.StorageConfig) (storage.Backend, func(), error) {
@@ -37,6 +38,8 @@ func openBackend(ctx context.Context, cfg config.StorageConfig) (storage.Backend
 		return openGCS(ctx, cfg)
 	case "sftp":
 		return openSFTP(ctx, cfg)
+	case "webdav":
+		return openWebDAV(ctx, cfg)
 	default:
 		return nil, func() {}, fmt.Errorf("storage: unknown type %q", cfg.Type)
 	}
@@ -176,6 +179,21 @@ func openSFTP(ctx context.Context, cfg config.StorageConfig) (storage.Backend, f
 		return nil, func() {}, err
 	}
 	return b, cleanup, nil
+}
+
+func openWebDAV(ctx context.Context, cfg config.StorageConfig) (storage.Backend, func(), error) {
+	b, err := webdav.New(webdav.Options{
+		URL:      cfg.WebDAV.URL,
+		Username: cfg.WebDAV.Username,
+		Password: cfg.WebDAV.Password,
+	})
+	if err != nil {
+		return nil, func() {}, err
+	}
+	if err := b.Open(ctx); err != nil {
+		return nil, func() {}, err
+	}
+	return b, func() {}, nil
 }
 
 // stripScheme strips http(s):// from s, returning host:port. Used by openGCS

@@ -62,7 +62,7 @@ pg:
   conn_string: "host=... port=... user=... dbname=..."  # libpq URI or DSN
   version: 18                                  # PG major version (13..18)
 storage:
-  type: posix                                  # posix | s3 | azure | gcs | sftp
+  type: posix                                  # posix | s3 | azure | gcs | sftp | webdav
   path: /var/lib/pgsafe/store                  # absolute path; required for type=posix
 compression:
   codec: zstd                                  # gzip | lz4 | zstd | bzip2
@@ -122,7 +122,23 @@ storage:
     password: ""                               # OR private_key_file: /path/to/id_ed25519
     base_path: /srv/pgsafe
     host_key: "ssh-ed25519 AAAA..."            # required unless insecure_ignore_host_key: true
+
+# WebDAV (any RFC 4918 server, such as a Hetzner Storage Box)
+storage:
+  type: webdav
+  webdav:
+    url: https://u12345.your-storagebox.de/pgsafe   # the collection that holds the storage
+    username: u12345
+    password: "..."
 ```
+
+WebDAV notes:
+
+- Requests authenticate with HTTP Basic credentials, so `url` must be `https`. Plain `http` is accepted only for `localhost` and loopback addresses.
+- pgSafe creates the collection named by `url` if it is missing, but not the collections above it.
+- Each upload goes to `<file>.pgsafe-tmp` and is then moved over the final name (`MOVE` with `Overwrite: T`). Committing a backup's manifest uses `MOVE` with `Overwrite: F`, so the server must refuse to overwrite an existing file with `412 Precondition Failed`.
+- Listings use `PROPFIND` with `Depth: 1`, so servers that refuse `Depth: infinity` work.
+- WebDAV has no short-lived scoped credentials, so pgSafe mode (`pg.host` / `--ssh-target`) refuses WebDAV storage rather than give the worker the password. Back up over libpq instead.
 
 ## Operating pgSafe
 

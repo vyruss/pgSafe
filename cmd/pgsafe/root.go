@@ -61,7 +61,7 @@ func newRootCmd() *cobra.Command {
 	root.PersistentFlags().String("pg-conn-string", "", "libpq URI for the PG cluster (config-less mode)")
 	root.PersistentFlags().Int("pg-version", 0, "PG major version, 13..18 (config-less mode); leave 0 to auto-detect from server_version")
 	root.PersistentFlags().String("pg-host", "", "SSH target user@host[:port] when caller != pghost (config-less mode); empty = PG-native libpq")
-	root.PersistentFlags().String("storage-type", "", "storage backend type: posix|s3|azure|gcs|sftp (config-less mode); only posix is supported in config-less mode for now")
+	root.PersistentFlags().String("storage-type", "", "storage backend type: posix|s3|azure|gcs|sftp|webdav (config-less mode); only posix is supported in config-less mode for now")
 	root.PersistentFlags().String("storage-path", "", "storage root directory for storage-type=posix (config-less mode)")
 	root.PersistentFlags().StringSlice("encryption-recipient", nil, "age public key (repeatable; config-less mode)")
 	root.PersistentFlags().String("compression-codec", "zstd", "compression codec: zstd|gzip|none (config-less mode)")
@@ -276,6 +276,8 @@ func storageLocation(c config.StorageConfig) string {
 		return fmt.Sprintf("gs://%s", c.GCS.Bucket)
 	case "sftp":
 		return fmt.Sprintf("sftp://%s@%s%s", c.SFTP.Username, c.SFTP.Host, c.SFTP.BasePath)
+	case "webdav":
+		return c.WebDAV.URL
 	default:
 		return c.Type
 	}

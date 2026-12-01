@@ -65,6 +65,10 @@ import (
 //	       PGSAFE_REAL_SFTP_KEY (path to private key),
 //	       PGSAFE_REAL_SFTP_HOSTKEY (authorized_keys-format host key),
 //	       PGSAFE_REAL_SFTP_BASEPATH
+//	WebDAV: PGSAFE_REAL_WEBDAV_URL, PGSAFE_REAL_WEBDAV_USERNAME,
+//	       PGSAFE_REAL_WEBDAV_PASSWORD; the test is TestWebDAVRealServer in
+//	       internal/storage/webdav, which runs the driver's whole
+//	       integration suite against the server
 
 func skipUnlessRealCloud(t *testing.T) {
 	t.Helper()

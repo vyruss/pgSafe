@@ -161,6 +161,7 @@ storages:
 compression: { codec: zstd, level: 3 }
 encryption: { recipients: ["age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"] }
 `,
+		"webdav": webdavYAML("https://storagebox.example/pgsafe", "pgsafe", "hunter2"),
 	}
 	for name, yaml := range cases {
 		yaml := yaml
@@ -532,5 +533,65 @@ encryption:
 	}
 	if !strings.Contains(err.Error(), "floppy") {
 		t.Errorf("error %q does not name the bad type", err)
+	}
+}
+
+// webdavYAML is a valid config with one webdav storage, except for what
+// the arguments make invalid.
+func webdavYAML(url, username, password string) string {
+	return `
+server: demo
+pg: { conn_string: "host=localhost", version: 18 }
+storages:
+  - type: webdav
+    webdav:
+      url: "` + url + `"
+      username: "` + username + `"
+      password: "` + password + `"
+compression: { codec: zstd, level: 3 }
+encryption: { recipients: ["age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"] }
+`
+}
+
+// TestValidateWebDAV: a webdav storage needs a URL, a username and a
+// password, and the URL must be https unless it points at the loopback
+// interface, so the Basic credentials never cross a network unencrypted.
+func TestValidateWebDAV(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name, url, user, pass, wantErr string
+	}{
+		{"https", "https://storagebox.example/pgsafe", "u", "p", ""},
+		{"http on 127.0.0.1", "http://127.0.0.1:8080/dav", "u", "p", ""},
+		{"http on localhost", "http://localhost:8080/dav", "u", "p", ""},
+		{"http on ::1", "http://[::1]:8080/dav", "u", "p", ""},
+		{"http elsewhere", "http://storagebox.example/pgsafe", "u", "p", "https"},
+		{"no scheme", "storagebox.example/pgsafe", "u", "p", "url"},
+		{"no url", "", "u", "p", "url"},
+		{"no username", "https://storagebox.example/pgsafe", "", "p", "username"},
+		{"no password", "https://storagebox.example/pgsafe", "u", "", "password"},
+	}
+	for _, c := range cases {
+		c := c
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			err := mustLoad(t, webdavYAML(c.url, c.user, c.pass)).Validate()
+			switch {
+			case c.wantErr == "" && err != nil:
+				t.Errorf("Validate: %v", err)
+			case c.wantErr != "" && (err == nil || !strings.Contains(err.Error(), c.wantErr)):
+				t.Errorf("Validate = %v, want an error naming %q", err, c.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateRejectsWebDAVSectionUnderAnotherType(t *testing.T) {
+	t.Parallel()
+	yaml := strings.Replace(validYAML, "    path: /var/lib/pgsafe/storage\n",
+		"    path: /var/lib/pgsafe/storage\n    webdav: { url: \"https://storagebox.example/pgsafe\", username: u, password: p }\n", 1)
+	err := mustLoad(t, yaml).Validate()
+	if err == nil || !strings.Contains(err.Error(), "webdav") {
+		t.Errorf("Validate = %v, want an error naming the stray webdav section", err)
 	}
 }

@@ -1,6 +1,7 @@
 // Package cloudtest spins up cloud-storage emulators (RustFS for S3, Azurite
-// for Azure Blob, fake-gcs-server for GCS, OpenSSH for SFTP) under
-// testcontainers-go for use in pgSafe integration tests.
+// for Azure Blob, fake-gcs-server for GCS, OpenSSH for SFTP, Apache httpd
+// with mod_dav for WebDAV) under testcontainers-go for use in pgSafe
+// integration tests.
 //
 // Each StartXxx(t) helper:
 //   - launches the container,

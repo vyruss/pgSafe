@@ -153,3 +153,39 @@ func TestSFTPSmokeRoundTrip(t *testing.T) {
 		t.Errorf("SFTP round-trip mismatch: got %q, want %q", got, payload)
 	}
 }
+
+// TestWebDAVSmokeRoundTrip: the httpd container accepts a PUT and a GET of
+// the same file with the endpoint's credentials, and refuses them without.
+func TestWebDAVSmokeRoundTrip(t *testing.T) {
+	t.Parallel()
+	ep := cloudtest.StartWebDAV(t)
+	payload := []byte("hello webdav\n")
+	do := func(method string, body io.Reader, auth bool) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(method, ep.URL+"/hello.txt", body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if auth {
+			req.SetBasicAuth(ep.Username, ep.Password)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", method, err)
+		}
+		return resp
+	}
+
+	if resp := do(http.MethodPut, bytes.NewReader(payload), false); resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("PUT without credentials: %s, want 401", resp.Status)
+	}
+	if resp := do(http.MethodPut, bytes.NewReader(payload), true); resp.StatusCode != http.StatusCreated {
+		t.Fatalf("PUT: %s, want 201", resp.Status)
+	}
+	resp := do(http.MethodGet, nil, true)
+	defer func() { _ = resp.Body.Close() }()
+	got, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusOK || !bytes.Equal(got, payload) {
+		t.Errorf("GET: %s %q, %v; want 200 %q", resp.Status, got, err, payload)
+	}
+}

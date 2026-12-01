@@ -100,7 +100,7 @@ Module-by-module surfaces (details live in each package's doc comments):
 
 - **`internal/config`** — `Config` struct + named sub-structs, strict YAML decode (`KnownFields(true)`), single `Validate()` seam.
 - **`internal/log`** — `*slog.Logger` factory locked to `json` / `text` formats.
-- **`internal/storage`** — `Backend` interface (`Open` / `Put` / `Commit` / `Get` / `Stat` / `List` / `Delete`), the optional `BatchDeleter` interface and `DeleteAll`, the optional `PrefixLister` interface and `ListPrefix`; concrete drivers `posix`, `s3`, `azure`, `gcs`, `sftp`; fan-out via `multi`.
+- **`internal/storage`** — `Backend` interface (`Open` / `Put` / `Commit` / `Get` / `Stat` / `List` / `Delete`), the optional `BatchDeleter` interface and `DeleteAll`, the optional `PrefixLister` interface and `ListPrefix`; concrete drivers `posix`, `s3`, `azure`, `gcs`, `sftp`, `webdav`; fan-out via `multi`.
 - **`internal/filter`** — streaming hash → compress → encrypt pipeline; `compression` (`Codec` + 4 implementations); `encryption` (age); `hash` (SHA-256); `pagechecksum` (PG FNV-1a heap-page validator).
 - **`internal/manifest`** — PG-native `backup_manifest` `Builder` + `Sidecar` (Storage-Metadata.json) + LSN type + INCREMENTAL.* file format.
 - **`internal/pg`** — `Cluster` seam, `conn` (pgxpool wrapper), `identity` (SQL functions only, no on-disk pg_control), `basebackup` (shells out to `pg_basebackup`), `bracket` (Modern PG 15+, Legacy PG 13/14), `readbinary` (`pg_read_binary_file` chunked reads), `walsummary` (PG 17+ WAL summarizer), `pgtest` (testcontainers fixture).
@@ -160,8 +160,13 @@ Each cloud backend's `Commit(tmp, final)` is atomic and refuses to overwrite:
 | `azure` | `GetProperties(final)` | `CopyFromURL(IfNoneMatch="*")` | delete tmp |
 | `gcs` | `Attrs(final)` | `Copier.If(Conditions{DoesNotExist:true}).Run` | delete tmp |
 | `sftp` | `Stat(final)` | `Rename` (server-side atomicity) | (rename is atomic) |
+| `webdav` | (none: the server checks) | `MOVE` with `Overwrite: F`; `412 Precondition Failed` → `os.ErrExist` | (move is atomic) |
 
 The HEAD pre-check is defence-in-depth; some MinIO builds quietly accept a `CopyObject` without honouring `IfNoneMatch`. The `If-None-Match: *` capability on AWS S3 went GA in August 2024 — older clients and S3-compat backends may return `NotImplemented`; `Open()` probes for it and fails fast.
+
+### WebDAV driver
+
+`internal/storage/webdav` speaks RFC 4918 with `net/http` and `encoding/xml` only (D-023). `Put` streams a chunked `PUT` to `<path>.pgsafe-tmp` and on `Close` moves it over `<path>` with `MOVE` and `Overwrite: T`, so a failed upload never leaves a partial file under the final name. A `PUT` or `MOVE` into a missing collection fails with `409 Conflict`, so the driver first creates every missing collection between the storage collection and the file with `MKCOL` (`405 Method Not Allowed` means it exists) and remembers the ones it has seen. `List` walks collections with `PROPFIND` and `Depth: 1`, because servers commonly refuse `Depth: infinity` (Apache mod_dav does by default), and it accepts `href`s given either as absolute paths or as full URLs. Basic credentials go with every request, so config validation requires `https` except for loopback hosts. The CI emulator is the official `httpd` image with mod_dav and mod_dav_fs enabled (`cloudtest.StartWebDAV`). The driver's integration tests are one suite that runs against that emulator and, when `PGSAFE_REAL_CLOUD=1` and `PGSAFE_REAL_WEBDAV_{URL,USERNAME,PASSWORD}` are set, against a real server such as a Hetzner Storage Box.
 
 ### Multi-storage fan-out (Invariant #10)
 
@@ -568,3 +573,9 @@ See [Resume protocol](#resume-protocol) above for the design. Three deliberate d
 - **Reason:** WAL holds every change written to the database, so storing it in plaintext would leave the archive readable by anyone with storage credentials while the backups are encrypted.
 - **Consequence:** `archive-get` needs `--identity-file`, readable by the operating-system user that runs PostgreSQL on the restored server for as long as recovery runs. The `restore_command` a local restore writes passes the restore's own `--identity-file`; a restore through a worker passes the caller's `restore_command` to the target unchanged, so it must name a key file on that host.
 - **Reversal:** store the bytes unchanged under the same name scheme; `Get` then copies instead of unwrapping.
+
+### D-023 — WebDAV storage, caller-side only
+
+- **pgBackRest:** has no WebDAV repository type (its storage drivers are posix, cifs, s3, azure, gcs, sftp and remote).
+- **pgSafe:** a `webdav` storage type for any RFC 4918 server, with a Hetzner Storage Box as the first target. The client uses only the standard library: pgSafe needs six methods (`PUT`, `GET`, `PROPFIND`, `DELETE`, `MKCOL`, `MOVE`), which do not justify a dependency. pgSafe mode refuses WebDAV storage, because WebDAV has no short-lived scoped credentials and the worker would have to be given the account password (Tenet 3).
+- **Reversal:** for pgSafe mode, add a `webdav` credential type that passes the password to the worker, as `sftp_key` passes the SFTP key.

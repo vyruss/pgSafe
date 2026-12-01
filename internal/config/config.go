@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -119,7 +121,8 @@ type PGConfig struct {
 }
 
 // StorageConfig discriminates by Type and inlines the per-backend sub-config.
-// Exactly one of {Path, S3, Azure, GCS, SFTP} must be populated, matching Type.
+// Exactly one of {Path, S3, Azure, GCS, SFTP, WebDAV} must be populated,
+// matching Type.
 type StorageConfig struct {
 	Type string `yaml:"type"`
 
@@ -128,10 +131,11 @@ type StorageConfig struct {
 
 	// Cloud-backend sub-configs. Tagged ",omitempty" so a YAML file with
 	// only the active backend's section round-trips cleanly.
-	S3    *S3Config    `yaml:"s3,omitempty"`
-	Azure *AzureConfig `yaml:"azure,omitempty"`
-	GCS   *GCSConfig   `yaml:"gcs,omitempty"`
-	SFTP  *SFTPConfig  `yaml:"sftp,omitempty"`
+	S3     *S3Config     `yaml:"s3,omitempty"`
+	Azure  *AzureConfig  `yaml:"azure,omitempty"`
+	GCS    *GCSConfig    `yaml:"gcs,omitempty"`
+	SFTP   *SFTPConfig   `yaml:"sftp,omitempty"`
+	WebDAV *WebDAVConfig `yaml:"webdav,omitempty"`
 }
 
 // S3Config covers the operator-supplied side of an S3 (or S3-compatible)
@@ -181,6 +185,16 @@ type SFTPConfig struct {
 	InsecureIgnoreHostKey bool   `yaml:"insecure_ignore_host_key,omitempty"`
 }
 
+// WebDAVConfig covers an RFC 4918 WebDAV server, such as a Hetzner Storage
+// Box. URL is the collection that holds the storage; requests authenticate
+// with HTTP Basic credentials, so URL must be https unless it points at the
+// loopback interface.
+type WebDAVConfig struct {
+	URL      string `yaml:"url"`
+	Username string `yaml:"username"`
+	Password string `yaml:"password"`
+}
+
 // CompressionConfig is the YAML `compression:` block. Codec must be
 // one of the values in validCodecs; Level is codec-specific (0 picks
 // the codec default).
@@ -207,7 +221,7 @@ type LogConfig struct {
 // error; widening one is a deliberate design change with its own RFC.
 var (
 	validCodecs       = []string{"gzip", "lz4", "zstd", "bzip2"}
-	validStorageTypes = []string{"posix", "s3", "azure", "gcs", "sftp"}
+	validStorageTypes = []string{"posix", "s3", "azure", "gcs", "sftp", "webdav"}
 	validPGVersions   = []int{13, 14, 15, 16, 17, 18}
 	validLogFormats   = []string{"json", "text"}
 	validLogLevels    = []string{"debug", "info", "warn", "error"}
@@ -234,6 +248,9 @@ func (r *StorageConfig) validateBackend() error {
 	}
 	if r.Type != "sftp" && r.SFTP != nil {
 		mismatched = append(mismatched, "sftp")
+	}
+	if r.Type != "webdav" && r.WebDAV != nil {
+		mismatched = append(mismatched, "webdav")
 	}
 	if len(mismatched) > 0 {
 		return fmt.Errorf("config: storage.type = %q but unrelated section(s) present: %s",
@@ -296,6 +313,23 @@ func (r *StorageConfig) validateBackend() error {
 		}
 		if r.SFTP.HostKey == "" && !r.SFTP.InsecureIgnoreHostKey {
 			return errors.New("config: storage.sftp requires host_key (recommended) or insecure_ignore_host_key=true")
+		}
+	case "webdav":
+		if r.WebDAV == nil {
+			return errors.New("config: storage.webdav section required for type=webdav")
+		}
+		u, err := url.Parse(r.WebDAV.URL)
+		if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+			return fmt.Errorf("config: storage.webdav.url = %q must be an https URL with a host", r.WebDAV.URL)
+		}
+		if u.Scheme == "http" && !isLoopback(u.Hostname()) {
+			return fmt.Errorf("config: storage.webdav.url = %q must use https: the password is sent with every request", r.WebDAV.URL)
+		}
+		if r.WebDAV.Username == "" {
+			return errors.New("config: storage.webdav.username must be non-empty")
+		}
+		if r.WebDAV.Password == "" {
+			return errors.New("config: storage.webdav.password must be non-empty")
 		}
 	}
 	return nil
@@ -399,4 +433,13 @@ func (c *Config) Validate() error {
 			c.Log.Level, strings.Join(validLogLevels, ", "))
 	}
 	return nil
+}
+
+// isLoopback reports whether host names the loopback interface.
+func isLoopback(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

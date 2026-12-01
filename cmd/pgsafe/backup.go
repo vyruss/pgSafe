@@ -53,6 +53,9 @@ func newBackupCmd() *cobra.Command {
 			// are pgSafe-only; reject when there's no worker to receive
 			// them.
 			mode := inferBackupMode(sshTarget, workers, workersExplicit)
+			if mode == backup.ModeWorker && cfg.PrimaryStorage().Type == "webdav" {
+				return errCfg("backup: webdav storage is not supported in pgSafe mode, which would give the worker the WebDAV password; unset pg.host and --ssh-target to back up over libpq")
+			}
 			if mode != backup.ModeWorker {
 				if cmd.Flags().Changed("remote-command") {
 					return errCfg("backup: --remote-command requires pg.host (pgSafe mode); set pg.host in the YAML or pass --ssh-target")
