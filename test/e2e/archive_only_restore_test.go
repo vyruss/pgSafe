@@ -250,19 +250,9 @@ func bootArchiveOnlyAndAmcheck(t *testing.T, restoreDir, hostBinary, hostConfig,
 		return fmt.Errorf("docker run failed: %w\n%s", err, out)
 	}
 
-	// Wait for PG to accept connections — recovery needs to fetch WAL via
-	// archive-get, so this can take longer than the standard 30s; use 60s.
-	for i := 0; i < 60; i++ {
-		probe := exec.Command("docker", "exec", containerName,
-			"psql", "-U", "postgres", "-d", "postgres", "-tA", "-c", "SELECT 1")
-		if out, err := probe.CombinedOutput(); err == nil && strings.Contains(string(out), "1") {
-			break
-		}
-		if i == 59 {
-			logs, _ := exec.Command("docker", "logs", containerName).CombinedOutput()
-			return fmt.Errorf("PG did not become ready in 60s\n--- logs ---\n%s", logs)
-		}
-		time.Sleep(1 * time.Second)
+	// Recovery fetches WAL through archive-get, so it gets 60s.
+	if err := waitRecoveryDone(containerName, 60*time.Second); err != nil {
+		return err
 	}
 
 	// Confirm both halves of the dataset (the second half required WAL replay

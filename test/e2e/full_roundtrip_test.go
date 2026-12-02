@@ -192,20 +192,8 @@ func bootRestoredAndAmcheck(t *testing.T, restoreDir string) error {
 		return fmt.Errorf("docker run failed: %w\n%s", err, out)
 	}
 
-	for i := 0; i < 30; i++ {
-		probe := exec.Command("docker", "exec", containerName,
-			"psql", "-U", "postgres", "-d", "postgres", "-tA", "-c", "SELECT 1")
-		if out, err := probe.CombinedOutput(); err == nil && strings.Contains(string(out), "1") {
-			break
-		}
-		if i == 29 {
-			logs, _ := exec.Command("docker", "logs", containerName).CombinedOutput()
-			inspect, _ := exec.Command("docker", "inspect", "--format",
-				"{{.State.Status}} {{.State.ExitCode}} {{.State.Error}}", containerName).CombinedOutput()
-			return fmt.Errorf("PG did not become ready in 30s\n--- inspect ---\n%s\n--- logs ---\n%s",
-				inspect, logs)
-		}
-		time.Sleep(1 * time.Second)
+	if err := waitRecoveryDone(containerName, 30*time.Second); err != nil {
+		return err
 	}
 
 	createExt := exec.Command("docker", "exec", containerName,

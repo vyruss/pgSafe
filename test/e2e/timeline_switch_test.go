@@ -190,17 +190,10 @@ func startRestoredCluster(t *testing.T, dataDir, repoDir, walArchive, linuxBin, 
 		t.Fatalf("docker run: %v\n%s", err, out)
 	}
 	t.Cleanup(c.stop)
-	for i := 0; i < 90; i++ {
-		out, err := exec.Command("docker", "exec", c.name, "psql", "-U", "postgres", "-d", "postgres", "-tA",
-			"-c", "SELECT NOT pg_is_in_recovery()").CombinedOutput()
-		if err == nil && strings.TrimSpace(string(out)) == "t" {
-			return c
-		}
-		time.Sleep(time.Second)
+	if err := waitRecoveryDone(c.name, 90*time.Second); err != nil {
+		t.Fatal(err)
 	}
-	logs, _ := exec.Command("docker", "logs", c.name).CombinedOutput()
-	t.Fatalf("restored cluster %s did not finish recovery in 90s\n%s", c.name, logs)
-	return nil
+	return c
 }
 
 func (c *restoredCluster) psql(t *testing.T, sql string) string {

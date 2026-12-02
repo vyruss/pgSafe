@@ -148,17 +148,8 @@ func bootStandaloneAndQuery(t *testing.T, restoreDir, table, wantRows string) er
 	if out, err := run.CombinedOutput(); err != nil {
 		return fmt.Errorf("docker run: %w\n%s", err, out)
 	}
-	for i := 0; i < 30; i++ {
-		probe := exec.Command("docker", "exec", containerName,
-			"psql", "-U", "postgres", "-d", "postgres", "-tA", "-c", "SELECT 1")
-		if out, err := probe.CombinedOutput(); err == nil && strings.Contains(string(out), "1") {
-			break
-		}
-		if i == 29 {
-			logs, _ := exec.Command("docker", "logs", containerName).CombinedOutput()
-			return fmt.Errorf("PG not ready in 30s\n--- logs ---\n%s", logs)
-		}
-		time.Sleep(1 * time.Second)
+	if err := waitRecoveryDone(containerName, 30*time.Second); err != nil {
+		return err
 	}
 	out, err := exec.Command("docker", "exec", containerName,
 		"psql", "-U", "postgres", "-d", "postgres", "-tA", "-c",

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // pgsafeBinary builds (or returns the cached path to) the pgsafe binary the
@@ -88,4 +89,23 @@ func runPgVerifybackup(t *testing.T, dir string) error {
 		return fmt.Errorf("pg_verifybackup output unexpected: %s", out)
 	}
 	return nil
+}
+
+// waitRecoveryDone waits until the Postgres in container has finished
+// recovery and accepts writes. SELECT 1 and pg_isready succeed earlier,
+// once a hot standby reaches a consistent state, while it still replays
+// WAL and refuses writes.
+func waitRecoveryDone(container string, timeout time.Duration) error {
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); time.Sleep(time.Second) {
+		out, err := exec.Command("docker", "exec", container, "psql", "-U", "postgres", "-d", "postgres", "-tA",
+			"-c", "SELECT NOT pg_is_in_recovery()").CombinedOutput()
+		if err == nil && strings.TrimSpace(string(out)) == "t" {
+			return nil
+		}
+	}
+	state, _ := exec.Command("docker", "inspect", "--format",
+		"{{.State.Status}} {{.State.ExitCode}} {{.State.Error}}", container).CombinedOutput()
+	logs, _ := exec.Command("docker", "logs", container).CombinedOutput()
+	return fmt.Errorf("%s did not finish recovery in %s\n--- state ---\n%s\n--- logs ---\n%s",
+		container, timeout, state, logs)
 }
