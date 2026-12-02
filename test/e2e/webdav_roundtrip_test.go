@@ -41,15 +41,20 @@ log:
 // TestE2EWebDAVStorage runs pgsafe against a WebDAV server (Apache httpd
 // with mod_dav) through the CLI: server add, a self-contained backup,
 // verify, a restore that boots to consistency and passes pg_amcheck with
-// every row, and one WAL file through archive-push and archive-get.
+// every row, and one WAL file through archive-push and archive-get. Every
+// request goes through a proxy that fails every 100th distinct one before
+// it reaches the server, so the backup, verify and restore succeed only by
+// retrying. Each fault costs a real backoff wait, so the internal suite
+// (TestWebDAVEmulatorThroughAFlakyProxy) fails every third request instead.
 func TestE2EWebDAVStorage(t *testing.T) {
 	pg := pgtest.StartPG18(t)
 	dav := cloudtest.StartWebDAV(t)
+	proxy := cloudtest.StartFlakyProxy(t, dav.URL, 100)
 	bin := pgsafeBinary(t)
 	ctx := context.Background()
 
 	configPath := filepath.Join(t.TempDir(), "pgsafe.yaml")
-	configBody := fmt.Sprintf(webdavConfigTemplate, pg.SuperDSN, dav.URL+"/pgsafe", dav.Username, dav.Password, pg.AgeRecipient)
+	configBody := fmt.Sprintf(webdavConfigTemplate, pg.SuperDSN, proxy.URL+"/pgsafe", dav.Username, dav.Password, pg.AgeRecipient)
 	if err := os.WriteFile(configPath, []byte(configBody), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
@@ -102,5 +107,10 @@ func TestE2EWebDAVStorage(t *testing.T) {
 	runPgsafe(t, bin, "archive-get", "--config", configPath, "--identity-file", pg.AgeIdentityFile, seg, dst)
 	if got, err := os.ReadFile(dst); err != nil || !bytes.Equal(got, body) {
 		t.Errorf("archive-get wrote %d bytes (%v), want the %d pushed", len(got), err, len(body))
+	}
+	if n := proxy.Faults(); n == 0 {
+		t.Error("the proxy failed no requests, so the commands did not exercise retries")
+	} else {
+		t.Logf("the proxy failed %d requests; every command succeeded", n)
 	}
 }

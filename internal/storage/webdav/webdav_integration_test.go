@@ -63,6 +63,20 @@ func TestWebDAVEmulator(t *testing.T) {
 	runSuite(t, ep.URL, ep.Username, ep.Password)
 }
 
+// TestWebDAVEmulatorThroughAFlakyProxy runs the suite through a proxy that
+// fails every third distinct request with 503 or a closed connection before
+// it reaches the server; retries must hide every failure.
+func TestWebDAVEmulatorThroughAFlakyProxy(t *testing.T) {
+	ep := cloudtest.StartWebDAV(t)
+	p := cloudtest.StartFlakyProxy(t, ep.URL, 3)
+	t.Cleanup(func() {
+		if p.Faults() == 0 {
+			t.Error("the proxy failed no requests, so the suite did not exercise retries")
+		}
+	})
+	runSuite(t, p.URL, ep.Username, ep.Password)
+}
+
 // TestWebDAVRealServer runs the suite against a real server, such as a
 // Hetzner Storage Box sub-account, in a per-run collection under
 // PGSAFE_REAL_WEBDAV_URL that it deletes afterwards. Gated like the other
@@ -131,16 +145,20 @@ func getBytes(t *testing.T, r *webdav.Backend, rel string) []byte {
 	return got
 }
 
-// putRoundTrip streams 20 MiB, in a chunked PUT, into collections
-// that do not exist yet, and reads the same bytes back.
+// putRoundTrip uploads, into collections that do not exist yet, 20 MiB in
+// one PUT with a Content-Length and RetryLimit+8 MiB in a chunked PUT, and
+// reads the same bytes back.
 func putRoundTrip(t *testing.T, r *webdav.Backend) {
-	body := make([]byte, 20<<20)
-	if _, err := rand.Read(body); err != nil {
-		t.Fatal(err)
-	}
-	putBytes(t, r, "20261201T000000F/base/16384/2619", body)
-	if got := getBytes(t, r, "20261201T000000F/base/16384/2619"); !bytes.Equal(got, body) {
-		t.Errorf("round trip returned %d bytes, want the %d written", len(got), len(body))
+	for _, size := range []int{20 << 20, webdav.RetryLimit + 8<<20} {
+		body := make([]byte, size)
+		if _, err := rand.Read(body); err != nil {
+			t.Fatal(err)
+		}
+		rel := fmt.Sprintf("20261201T000000F/base/16384/%d", size)
+		putBytes(t, r, rel, body)
+		if got := getBytes(t, r, rel); !bytes.Equal(got, body) {
+			t.Errorf("round trip returned %d bytes, want the %d written", len(got), len(body))
+		}
 	}
 }
 

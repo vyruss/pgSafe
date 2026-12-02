@@ -138,6 +138,7 @@ WebDAV notes:
 - pgSafe creates the collection named by `url` if it is missing, but not the collections above it.
 - Each upload goes to `<file>.pgsafe-tmp` and is then moved over the final name (`MOVE` with `Overwrite: T`). Committing a backup's manifest uses `MOVE` with `Overwrite: F`, so the server must refuse to overwrite an existing file with `412 Precondition Failed`.
 - Listings use `PROPFIND` with `Depth: 1`, so servers that refuse `Depth: infinity` work.
+- A request that fails with a network error or with `408`, `429`, `500`, `502`, `503` or `504` is sent again, up to five attempts over about half a minute. Files up to 32 MiB are held in memory while they upload so that their `PUT` can be sent again; a larger file streams, and a failure partway through it fails the command. A connection that reads or writes nothing for a minute fails its request; a slow transfer that keeps moving data is never cut off.
 - WebDAV has no short-lived scoped credentials, so pgSafe mode (`pg.host` / `--ssh-target`) refuses WebDAV storage rather than give the worker the password. Back up over libpq instead.
 
 ## Operating pgSafe

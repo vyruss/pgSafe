@@ -26,27 +26,49 @@ type reply struct {
 type request struct {
 	method, path, user, pass string
 	header                   http.Header
+	length                   int64 // Content-Length; -1 for a chunked body
 	body                     string
 }
 
+// reset, in stub.fails, closes the connection without a response.
+const reset = -1
+
 // stub is a WebDAV server that answers from a fixed table and records
-// every request; a request not in the table gets 500.
+// every request; a request not in the table gets 500. Before answering
+// from the table, it fails a request with each status queued for it in
+// fails, in order.
 type stub struct {
 	mu       sync.Mutex
 	replies  map[string]reply
+	fails    map[string][]int
 	requests []request
 }
 
 func newStub(t *testing.T, replies map[string]reply) (*stub, *httptest.Server) {
 	t.Helper()
-	s := &stub{replies: replies}
+	s := &stub{replies: replies, fails: map[string][]int{}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		user, pass, _ := r.BasicAuth()
+		key := r.Method + " " + r.URL.EscapedPath()
 		s.mu.Lock()
-		s.requests = append(s.requests, request{r.Method, r.URL.EscapedPath(), user, pass, r.Header.Clone(), string(body)})
-		rep, ok := s.replies[r.Method+" "+r.URL.EscapedPath()]
+		s.requests = append(s.requests, request{r.Method, r.URL.EscapedPath(), user, pass, r.Header.Clone(), r.ContentLength, string(body)})
+		fail := 0
+		if f := s.fails[key]; len(f) > 0 {
+			fail, s.fails[key] = f[0], f[1:]
+		}
+		rep, ok := s.replies[key]
 		s.mu.Unlock()
+		if fail == reset {
+			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				_ = conn.Close()
+			}
+			return
+		}
+		if fail != 0 {
+			w.WriteHeader(fail)
+			return
+		}
 		if !ok {
 			rep = reply{status: http.StatusInternalServerError}
 		}
@@ -68,6 +90,17 @@ func (s *stub) seen() []string {
 		out = append(out, r.method+" "+r.path)
 	}
 	return out
+}
+
+// count returns how many times the stub received "METHOD /path".
+func (s *stub) count(key string) int {
+	n := 0
+	for _, r := range s.seen() {
+		if r == key {
+			n++
+		}
+	}
+	return n
 }
 
 func (s *stub) last(method string) request {
@@ -283,13 +316,279 @@ func TestConcurrentPutsCreateEachCollectionOnce(t *testing.T) {
 			t.Errorf("Put %d: %v", i, err)
 		}
 	}
-	n := 0
-	for _, r := range s.seen() {
-		if r == "MKCOL /dav/dir/" {
-			n++
+	if n := s.count("MKCOL /dav/dir/"); n != 1 {
+		t.Errorf("MKCOL /dav/dir/ sent %d times, want 1", n)
+	}
+}
+
+func store(ctx context.Context, b *webdav.Backend, rel string, body []byte) error {
+	w, err := b.Put(ctx, rel)
+	if err != nil {
+		return err
+	}
+	if _, err := w.Write(body); err != nil {
+		_ = w.Close()
+		return err
+	}
+	return w.Close()
+}
+
+const fileListing = `<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+<D:response><D:href>/dav/f</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>7</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+</D:multistatus>`
+
+// TestTransientFailuresAreRetried: after a network error or a 408, 429,
+// 500, 502, 503 or 504, every operation sends its request again and
+// succeeds when the server does, and a resent upload carries the whole
+// body.
+func TestTransientFailuresAreRetried(t *testing.T) {
+	t.Parallel()
+	s, srv := newStub(t, map[string]reply{
+		"MKCOL /dav/":            {status: http.StatusMethodNotAllowed},
+		"PUT /dav/f.pgsafe-tmp":  {status: http.StatusCreated},
+		"MOVE /dav/f.pgsafe-tmp": {status: http.StatusNoContent},
+		"GET /dav/f":             {status: http.StatusOK, body: "payload"},
+		"PROPFIND /dav/f":        {status: http.StatusMultiStatus, body: fileListing},
+		"PROPFIND /dav/":         {status: http.StatusMultiStatus, body: rootListing},
+		"PROPFIND /dav/sub/":     {status: http.StatusMultiStatus, body: subListing},
+		"MOVE /dav/t":            {status: http.StatusCreated},
+		"DELETE /dav/f":          {status: http.StatusNoContent},
+	})
+	fails := map[string][]int{
+		"MKCOL /dav/":            {http.StatusGatewayTimeout},
+		"PUT /dav/f.pgsafe-tmp":  {http.StatusServiceUnavailable, reset},
+		"MOVE /dav/f.pgsafe-tmp": {reset},
+		"GET /dav/f":             {http.StatusBadGateway},
+		"PROPFIND /dav/f":        {http.StatusTooManyRequests},
+		"PROPFIND /dav/":         {http.StatusServiceUnavailable},
+		"MOVE /dav/t":            {http.StatusRequestTimeout},
+		"DELETE /dav/f":          {http.StatusInternalServerError},
+	}
+	for k, v := range fails {
+		s.fails[k] = slices.Clone(v)
+	}
+	b := newBackend(t, srv)
+	webdav.SetTimings(b, time.Minute, time.Millisecond)
+	ctx := context.Background()
+
+	if err := store(ctx, b, "f", []byte("payload")); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	rc, err := b.Get(ctx, "f")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got, err := io.ReadAll(rc); err != nil || string(got) != "payload" {
+		t.Errorf("Get = %q, %v; want payload", got, err)
+	}
+	_ = rc.Close()
+	if fi, err := b.Stat(ctx, "f"); err != nil || fi.Size != 7 {
+		t.Errorf("Stat = %+v, %v; want 7 bytes", fi, err)
+	}
+	if files, err := b.List(ctx, ""); err != nil || len(files) != 2 {
+		t.Errorf("List = %v, %v; want 2 files", files, err)
+	}
+	if err := b.Commit(ctx, "t", "c"); err != nil {
+		t.Errorf("Commit: %v", err)
+	}
+	if err := b.Delete(ctx, "f"); err != nil {
+		t.Errorf("Delete: %v", err)
+	}
+
+	for key, f := range fails {
+		if got, want := s.count(key), len(f)+1; got != want {
+			t.Errorf("%s sent %d times, want %d", key, got, want)
 		}
 	}
-	if n != 1 {
-		t.Errorf("MKCOL /dav/dir/ sent %d times, want 1", n)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range s.requests {
+		if r.method == http.MethodPut && (r.body != "payload" || r.length != 7) {
+			t.Errorf("a PUT sent %q with Content-Length %d, want payload with 7", r.body, r.length)
+		}
+	}
+}
+
+// TestRetriesStopAtTheLastAttempt: a request that keeps failing is sent
+// Attempts times, and the last failure comes back to the caller.
+func TestRetriesStopAtTheLastAttempt(t *testing.T) {
+	t.Parallel()
+	s, srv := newStub(t, map[string]reply{
+		"MKCOL /dav/":              {status: http.StatusMethodNotAllowed},
+		"PUT /dav/f.pgsafe-tmp":    {status: http.StatusServiceUnavailable},
+		"DELETE /dav/f.pgsafe-tmp": {status: http.StatusNotFound},
+	})
+	b := newBackend(t, srv)
+	webdav.SetTimings(b, time.Minute, time.Millisecond)
+	err := store(context.Background(), b, "f", []byte("payload"))
+	if err == nil || !strings.Contains(err.Error(), "503") {
+		t.Errorf("Put against a server that keeps answering 503 = %v, want the 503", err)
+	}
+	if n := s.count("PUT /dav/f.pgsafe-tmp"); n != webdav.Attempts {
+		t.Errorf("PUT sent %d times, want %d", n, webdav.Attempts)
+	}
+}
+
+// TestPermanentFailuresAreNotRetried: statuses that another attempt
+// cannot change go back to the caller after one request.
+func TestPermanentFailuresAreNotRetried(t *testing.T) {
+	t.Parallel()
+	s, srv := newStub(t, map[string]reply{
+		"MKCOL /dav/":              {status: http.StatusMethodNotAllowed},
+		"GET /dav/a":               {status: http.StatusUnauthorized},
+		"GET /dav/b":               {status: http.StatusForbidden},
+		"PROPFIND /dav/c":          {status: http.StatusNotFound},
+		"PUT /dav/d.pgsafe-tmp":    {status: http.StatusConflict},
+		"DELETE /dav/d.pgsafe-tmp": {status: http.StatusNotFound},
+	})
+	b := newBackend(t, srv)
+	webdav.SetTimings(b, time.Minute, time.Millisecond)
+	ctx := context.Background()
+	if _, err := b.Get(ctx, "a"); err == nil {
+		t.Error("Get after 401: want an error")
+	}
+	if _, err := b.Get(ctx, "b"); err == nil {
+		t.Error("Get after 403: want an error")
+	}
+	if _, err := b.Stat(ctx, "c"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Stat after 404 = %v, want os.ErrNotExist", err)
+	}
+	if err := store(ctx, b, "d", []byte("x")); err == nil {
+		t.Error("Put after 409: want an error")
+	}
+	for _, key := range []string{"GET /dav/a", "GET /dav/b", "PROPFIND /dav/c", "PUT /dav/d.pgsafe-tmp"} {
+		if n := s.count(key); n != 1 {
+			t.Errorf("%s sent %d times, want 1", key, n)
+		}
+	}
+}
+
+// TestRetryWaitEndsWithTheContext: a caller that gives up does not wait
+// out the backoff.
+func TestRetryWaitEndsWithTheContext(t *testing.T) {
+	t.Parallel()
+	_, srv := newStub(t, map[string]reply{"GET /dav/f": {status: http.StatusServiceUnavailable}})
+	b := newBackend(t, srv)
+	webdav.SetTimings(b, time.Minute, time.Hour)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := b.Get(ctx, "f"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Get = %v, want context.DeadlineExceeded", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("Get returned after %s, want soon after the context ended", d)
+	}
+}
+
+// TestLargeUploadsStreamAndAreSentOnce: an upload up to RetryLimit goes in
+// one PUT with a Content-Length; a larger one streams in a chunked PUT
+// instead of being held in memory, so its failure is returned, not resent.
+func TestLargeUploadsStreamAndAreSentOnce(t *testing.T) {
+	t.Parallel()
+	s, srv := newStub(t, map[string]reply{
+		"MKCOL /dav/":                {status: http.StatusMethodNotAllowed},
+		"PUT /dav/big.pgsafe-tmp":    {status: http.StatusCreated},
+		"MOVE /dav/big.pgsafe-tmp":   {status: http.StatusNoContent},
+		"DELETE /dav/big.pgsafe-tmp": {status: http.StatusNotFound},
+	})
+	b := newBackend(t, srv)
+	webdav.SetTimings(b, time.Minute, time.Millisecond)
+	ctx := context.Background()
+	big := make([]byte, webdav.RetryLimit+1)
+	if err := store(ctx, b, "big", big); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if put := s.last(http.MethodPut); put.length != -1 || len(put.body) != len(big) {
+		t.Errorf("PUT of %d bytes had Content-Length %d and sent %d bytes, want chunked with all of them", len(big), put.length, len(put.body))
+	}
+	s.mu.Lock()
+	s.fails["PUT /dav/big.pgsafe-tmp"] = []int{http.StatusServiceUnavailable}
+	s.mu.Unlock()
+	if err := store(ctx, b, "big", big); err == nil || !strings.Contains(err.Error(), "503") {
+		t.Errorf("streamed Put after 503 = %v, want the 503", err)
+	}
+	if n := s.count("PUT /dav/big.pgsafe-tmp"); n != 2 {
+		t.Errorf("PUT sent %d times for two Puts, want 2", n)
+	}
+}
+
+// TestStalledConnectionsTimeOut: a server that stops answering, or stops
+// reading an upload, fails the request after the stall timeout instead of
+// hanging, and the request is retried.
+func TestStalledConnectionsTimeOut(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	var mu sync.Mutex
+	gets := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "MKCOL":
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		case http.MethodGet:
+			mu.Lock()
+			gets++
+			mu.Unlock()
+		}
+		<-release
+	}))
+	t.Cleanup(func() { close(release); srv.Close() })
+	b := newBackend(t, srv)
+	webdav.SetTimings(b, 200*time.Millisecond, time.Millisecond)
+	ctx := context.Background()
+	start := time.Now()
+	if _, err := b.Get(ctx, "f"); err == nil {
+		t.Error("Get from a server that never answers: want an error")
+	}
+	mu.Lock()
+	if gets != webdav.Attempts {
+		t.Errorf("GET sent %d times, want %d", gets, webdav.Attempts)
+	}
+	mu.Unlock()
+
+	w, err := b.Put(ctx, "big")
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	chunk := make([]byte, 1<<20)
+	var werr error
+	for i := 0; i < webdav.RetryLimit>>20+64 && werr == nil; i++ {
+		_, werr = w.Write(chunk)
+	}
+	if cerr := w.Close(); werr == nil && cerr == nil {
+		t.Error("upload to a server that stops reading: want an error from Write or Close")
+	}
+	if d := time.Since(start); d > 30*time.Second {
+		t.Errorf("stalled requests took %s to fail, want about the stall timeout per attempt", d)
+	}
+}
+
+// TestSlowTransfersAreNotCutOff: the stall timeout bounds the time without
+// progress, not the length of a transfer.
+func TestSlowTransfersAreNotCutOff(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		for i := 0; i < 10; i++ {
+			_, _ = io.WriteString(w, "x")
+			w.(http.Flusher).Flush()
+			time.Sleep(100 * time.Millisecond)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	b := newBackend(t, srv)
+	webdav.SetTimings(b, 500*time.Millisecond, time.Millisecond)
+	start := time.Now()
+	rc, err := b.Get(context.Background(), "f")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	defer func() { _ = rc.Close() }()
+	if got, err := io.ReadAll(rc); err != nil || string(got) != "xxxxxxxxxx" {
+		t.Errorf("slow Get = %q, %v; want 10 bytes", got, err)
+	}
+	if d := time.Since(start); d < 500*time.Millisecond {
+		t.Errorf("transfer took %s, want longer than the 500ms stall timeout for this test to mean anything", d)
 	}
 }

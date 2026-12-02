@@ -14,16 +14,25 @@
 // commonly refuse Depth: infinity. A PUT or MOVE into a missing collection
 // fails with 409 Conflict, so missing parents are created with MKCOL first.
 //
+// A connection fails when no byte moves for stallTimeout, and a request
+// that fails with a network error or a transient status is sent again,
+// up to attempts times. Uploads up to retryLimit are held in memory so
+// that their PUT can be sent again; larger ones stream and are sent once.
+//
 // Errors that mean "not found" wrap os.ErrNotExist; "exists" wraps
 // os.ErrExist.
 package webdav
 
 import (
+	"bytes"
 	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -31,8 +40,29 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	pgsafestorage "github.com/vyruss/pgsafe/internal/storage"
+)
+
+const (
+	// stallTimeout is how long a connection may go without reading or
+	// writing a byte before its request fails. It bounds a hung server,
+	// not a slow one: a transfer of any length succeeds while bytes move.
+	// pgBackRest's io-timeout has the same meaning and default.
+	stallTimeout = time.Minute
+
+	// attempts is how many times a request is sent before a network error
+	// or a transient status is returned to the caller.
+	attempts = 5
+
+	// firstRetryDelay is the wait before the first resend; each later wait
+	// doubles, with jitter, so five attempts span about half a minute.
+	firstRetryDelay = 2 * time.Second
+
+	// retryLimit is the largest upload Put holds in memory so that its PUT
+	// can be sent again. It holds a 16 MiB WAL segment in any codec.
+	retryLimit = 32 << 20
 )
 
 // Options configure a Backend.
@@ -46,10 +76,11 @@ type Options struct {
 
 // Backend implements storage.Backend against a WebDAV collection.
 type Backend struct {
-	base     url.URL // Path ends with "/"
-	username string
-	password string
-	client   *http.Client
+	base       url.URL // Path ends with "/"
+	username   string
+	password   string
+	client     *http.Client
+	retryDelay time.Duration
 
 	// mu guards collections, the decoded paths of collections known to
 	// exist, and is held while one is created, so concurrent writers send
@@ -69,8 +100,56 @@ func New(opts Options) (*Backend, error) {
 	}
 	u.Path = strings.TrimSuffix(u.Path, "/") + "/"
 	u.RawPath = ""
-	return &Backend{base: *u, username: opts.Username, password: opts.Password, client: &http.Client{},
-		collections: map[string]bool{}}, nil
+	return &Backend{base: *u, username: opts.Username, password: opts.Password,
+		client: newClient(stallTimeout), retryDelay: firstRetryDelay, collections: map[string]bool{}}, nil
+}
+
+// newClient returns an HTTP/1.1 client whose connections fail after stall
+// without a byte read or written. HTTP/1.1 gives each request its own
+// connection, so a stall fails only the request that stalled.
+func newClient(stall time.Duration) *http.Client {
+	dialer := &net.Dialer{Timeout: 30 * time.Second}
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	return &http.Client{Transport: &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dialer.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return &stallConn{Conn: conn, stall: stall}, nil
+		},
+		TLSHandshakeTimeout: 10 * time.Second,
+		// An idle connection's pending read would time out after stall;
+		// closing it first keeps a request from being sent on a connection
+		// that is about to fail.
+		IdleConnTimeout: stall / 2,
+		Protocols:       &protocols,
+	}}
+}
+
+// stallConn moves the connection's deadline forward before every read and
+// write, so it times out only after stall without a byte moving. Setting
+// the deadline also extends a read already waiting, so a long upload does
+// not time out the wait for its response.
+type stallConn struct {
+	net.Conn
+	stall time.Duration
+}
+
+func (c *stallConn) Read(p []byte) (int, error) {
+	if err := c.SetDeadline(time.Now().Add(c.stall)); err != nil {
+		return 0, err
+	}
+	return c.Conn.Read(p)
+}
+
+func (c *stallConn) Write(p []byte) (int, error) {
+	if err := c.SetDeadline(time.Now().Add(c.stall)); err != nil {
+		return 0, err
+	}
+	return c.Conn.Write(p)
 }
 
 // Open creates the storage collection if it is missing. Idempotent. Its
@@ -80,9 +159,9 @@ func (r *Backend) Open(ctx context.Context) error {
 	return r.mkcol(ctx, r.base.Path)
 }
 
-// Put returns a streaming WriteCloser for relPath. Closing it is the
-// durability point: it finishes the upload to relPath.pgsafe-tmp and
-// moves that over relPath.
+// Put returns a WriteCloser for relPath. Closing it is the durability
+// point: it finishes the upload to relPath.pgsafe-tmp and moves that over
+// relPath.
 func (r *Backend) Put(ctx context.Context, relPath string) (io.WriteCloser, error) {
 	if relPath == "" {
 		return nil, errors.New("webdav: relPath is required")
@@ -90,60 +169,85 @@ func (r *Backend) Put(ctx context.Context, relPath string) (io.WriteCloser, erro
 	if err := r.mkcolParents(ctx, relPath); err != nil {
 		return nil, err
 	}
-	tmp := relPath + ".pgsafe-tmp"
-	pr, pw := io.Pipe()
-	req, err := r.newRequest(ctx, http.MethodPut, r.abs(tmp), pr)
-	if err != nil {
-		return nil, err
-	}
-	done := make(chan error, 1)
-	go func() {
-		err := r.upload(req, tmp)
-		_ = pr.CloseWithError(err)
-		done <- err
-	}()
-	return &writeCloser{r: r, ctx: ctx, pw: pw, done: done, tmp: tmp, final: relPath}, nil
+	return &writeCloser{r: r, ctx: ctx, tmp: relPath + ".pgsafe-tmp", final: relPath}, nil
 }
 
-// upload sends the PUT request for tmp and checks the server stored it.
-func (r *Backend) upload(req *http.Request, tmp string) error {
-	resp, err := r.client.Do(req) //nolint:bodyclose,gosec // expect drains and closes the body; the URL is the operator's configured storage
+// writeCloser holds an upload in buf while it fits in retryLimit, so Close
+// can send it in a PUT that is retried. Past the limit it streams the rest
+// through pw in a chunked PUT, which cannot be sent again.
+type writeCloser struct {
+	r          *Backend
+	ctx        context.Context
+	tmp, final string
+	buf        []byte
+	pw         *io.PipeWriter
+	done       chan error
+	closed     bool
+}
+
+func (w *writeCloser) Write(p []byte) (int, error) {
+	if w.pw == nil && len(w.buf)+len(p) <= retryLimit {
+		w.buf = append(w.buf, p...)
+		return len(p), nil
+	}
+	if w.pw == nil {
+		w.stream()
+	}
+	return w.pw.Write(p)
+}
+
+// stream starts a chunked PUT that sends buf and then every later write.
+func (w *writeCloser) stream() {
+	pr, pw := io.Pipe()
+	body := io.MultiReader(bytes.NewReader(w.buf), pr)
+	w.buf, w.pw, w.done = nil, pw, make(chan error, 1)
+	go func() {
+		err := w.r.upload(w.ctx, w.tmp, body)
+		_ = pr.CloseWithError(err)
+		w.done <- err
+	}()
+}
+
+// upload sends body to tmp in one chunked PUT.
+func (r *Backend) upload(ctx context.Context, tmp string, body io.Reader) error {
+	req, err := r.newRequest(ctx, http.MethodPut, r.abs(tmp), body)
+	if err != nil {
+		return err
+	}
+	resp, err := r.client.Do(req) //nolint:bodyclose,gosec // putResult drains and closes the body; the URL is the operator's configured storage
+	return putResult(resp, err, tmp)
+}
+
+// putResult checks that the server stored a PUT to tmp.
+func putResult(resp *http.Response, err error, tmp string) error {
 	if err != nil {
 		return fmt.Errorf("webdav: PUT %q: %w", tmp, err)
 	}
 	return expect(resp, http.MethodPut, tmp, http.StatusOK, http.StatusCreated, http.StatusNoContent)
 }
 
-type writeCloser struct {
-	r          *Backend
-	ctx        context.Context
-	pw         *io.PipeWriter
-	done       chan error
-	tmp, final string
-	closed     bool
-}
-
-func (w *writeCloser) Write(p []byte) (int, error) {
-	return w.pw.Write(p)
-}
-
-// Close ends the upload and moves the temporary file over the final one.
-// On failure it removes the temporary file.
+// Close finishes the upload and moves the temporary file over the final
+// one. On failure it removes the temporary file.
 func (w *writeCloser) Close() error {
 	if w.closed {
 		return nil
 	}
 	w.closed = true
-	_ = w.pw.Close()
-	if err := <-w.done; err != nil {
-		_ = w.r.Delete(w.ctx, w.tmp)
-		return err
+	var err error
+	if w.pw == nil {
+		resp, doErr := w.r.do(w.ctx, http.MethodPut, w.r.abs(w.tmp), w.buf, nil) //nolint:bodyclose // putResult drains and closes the body
+		err = putResult(resp, doErr, w.tmp)
+	} else {
+		_ = w.pw.Close()
+		err = <-w.done
 	}
-	if err := w.r.move(w.ctx, w.tmp, w.final, true); err != nil {
-		_ = w.r.Delete(w.ctx, w.tmp)
-		return err
+	if err == nil {
+		err = w.r.move(w.ctx, w.tmp, w.final, true)
 	}
-	return nil
+	if err != nil {
+		_ = w.r.Delete(w.ctx, w.tmp)
+	}
+	return err
 }
 
 // Commit moves tmp to final, refusing to overwrite an existing final.
@@ -155,13 +259,10 @@ func (r *Backend) Commit(ctx context.Context, tmp, final string) error {
 }
 
 func (r *Backend) move(ctx context.Context, from, to string, overwrite bool) error {
-	req, err := r.newRequest(ctx, "MOVE", r.abs(from), nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Destination", r.abs(to))
-	req.Header.Set("Overwrite", map[bool]string{true: "T", false: "F"}[overwrite])
-	resp, err := r.client.Do(req)
+	resp, err := r.do(ctx, "MOVE", r.abs(from), nil, http.Header{
+		"Destination": {r.abs(to)},
+		"Overwrite":   {map[bool]string{true: "T", false: "F"}[overwrite]},
+	})
 	if err != nil {
 		return fmt.Errorf("webdav: MOVE %q: %w", from, err)
 	}
@@ -178,11 +279,7 @@ func (r *Backend) move(ctx context.Context, from, to string, overwrite bool) err
 
 // Get streams a file out for restore.
 func (r *Backend) Get(ctx context.Context, relPath string) (io.ReadCloser, error) {
-	req, err := r.newRequest(ctx, http.MethodGet, r.abs(relPath), nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := r.client.Do(req)
+	resp, err := r.do(ctx, http.MethodGet, r.abs(relPath), nil, nil)
 	if err != nil {
 		return nil, fmt.Errorf("webdav: GET %q: %w", relPath, err)
 	}
@@ -251,11 +348,7 @@ func (r *Backend) List(ctx context.Context, prefix string) ([]pgsafestorage.File
 // Delete removes a single file. Surfaces os.ErrNotExist for absent files
 // so callers can errors.Is-detect that case portably.
 func (r *Backend) Delete(ctx context.Context, relPath string) error {
-	req, err := r.newRequest(ctx, http.MethodDelete, r.abs(relPath), nil)
-	if err != nil {
-		return err
-	}
-	resp, err := r.client.Do(req)
+	resp, err := r.do(ctx, http.MethodDelete, r.abs(relPath), nil, nil)
 	if err != nil {
 		return fmt.Errorf("webdav: DELETE %q: %w", relPath, err)
 	}
@@ -294,11 +387,7 @@ func (r *Backend) mkcol(ctx context.Context, dir string) error {
 	if r.collections[dir] {
 		return nil
 	}
-	req, err := r.newRequest(ctx, "MKCOL", r.urlFor(dir), nil)
-	if err != nil {
-		return err
-	}
-	resp, err := r.client.Do(req)
+	resp, err := r.do(ctx, "MKCOL", r.urlFor(dir), nil, nil)
 	if err != nil {
 		return fmt.Errorf("webdav: MKCOL %q: %w", dir, err)
 	}
@@ -343,13 +432,10 @@ const propfindBody = `<?xml version="1.0" encoding="utf-8"?>` +
 // propfind asks for the resource type, size and modification time of the
 // resource at target and, with depth "1", of its members.
 func (r *Backend) propfind(ctx context.Context, target, depth string) ([]entry, error) {
-	req, err := r.newRequest(ctx, "PROPFIND", target, strings.NewReader(propfindBody))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Depth", depth)
-	req.Header.Set("Content-Type", "application/xml; charset=utf-8")
-	resp, err := r.client.Do(req)
+	resp, err := r.do(ctx, "PROPFIND", target, []byte(propfindBody), http.Header{
+		"Depth":        {depth},
+		"Content-Type": {"application/xml; charset=utf-8"},
+	})
 	if err != nil {
 		return nil, fmt.Errorf("PROPFIND: %w", err)
 	}
@@ -422,6 +508,49 @@ func (r *Backend) newRequest(ctx context.Context, method, target string, body io
 	}
 	req.SetBasicAuth(r.username, r.password)
 	return req, nil
+}
+
+// do sends a request with body and header and returns the response for
+// the caller to check. After a network error or a transient status it
+// sends the request again, up to attempts times, waiting retryDelay and
+// then twice as long each time, with jitter so parallel workers spread
+// out.
+func (r *Backend) do(ctx context.Context, method, target string, body []byte, header http.Header) (*http.Response, error) {
+	delay := r.retryDelay
+	for attempt := 1; ; attempt++ {
+		req, err := r.newRequest(ctx, method, target, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(req.Header, header)
+		resp, err := r.client.Do(req) //nolint:gosec // the URL is the operator's configured storage
+		if attempt == attempts || ctx.Err() != nil || !transient(resp, err) {
+			return resp, err
+		}
+		if resp != nil {
+			drain(resp)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(delay/2 + rand.N(delay/2+1)): //nolint:gosec // jitter, not a secret
+		}
+		delay *= 2
+	}
+}
+
+// transient reports whether another attempt might succeed after a request
+// failed with err or got resp.
+func transient(resp *http.Response, err error) bool {
+	if err != nil {
+		return true
+	}
+	switch resp.StatusCode {
+	case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
+		http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
 }
 
 // expect returns nil when resp has one of the wanted statuses, and an
